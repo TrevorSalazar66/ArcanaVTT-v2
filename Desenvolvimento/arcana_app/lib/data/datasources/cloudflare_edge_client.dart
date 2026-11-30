@@ -33,8 +33,11 @@ class CloudflareEdgeClient {
   })  : baseUrl = baseUrl ?? defaultBaseUrl,
         _httpClient = httpClient ?? http.Client();
 
-  Future<EdgeResponse> postAuth(Map<String, dynamic> payload) async {
-    return _post('/api/auth', payload, authenticated: false);
+  Future<EdgeResponse> postAuth(
+    Map<String, dynamic> payload, {
+    bool includeAuth = false,
+  }) async {
+    return _post('/api/auth', payload, authenticated: includeAuth);
   }
 
   Future<EdgeResponse> postSync(Map<String, dynamic> payload) async {
@@ -56,11 +59,14 @@ class CloudflareEdgeClient {
         statusCode: response.statusCode,
         data: map,
       );
-    } catch (e) {
-      return EdgeResponse(
+    } catch (_) {
+      return const EdgeResponse(
         ok: false,
         statusCode: 0,
-        data: {'offline_fallback': true, 'error': e.toString()},
+        data: {
+          'offline_fallback': true,
+          'error': 'Falha de comunicacao com o servidor.',
+        },
       );
     }
   }
@@ -103,13 +109,13 @@ class CloudflareEdgeClient {
         statusCode: response.statusCode,
         data: map,
       );
-    } catch (e) {
-      return EdgeResponse(
+    } catch (_) {
+      return const EdgeResponse(
         ok: false,
         statusCode: 0,
         data: {
           'offline_fallback': true,
-          'error': e.toString(),
+          'error': 'Falha de comunicacao com o servidor.',
         },
       );
     }

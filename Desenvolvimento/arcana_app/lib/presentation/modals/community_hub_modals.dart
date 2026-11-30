@@ -228,16 +228,6 @@ class _GuildDetailModalState extends State<GuildDetailModal> {
                     HeraldicChipPill(label: 'Clas max: ${g.maxClans}', color: p.goldHighlight),
                   ],
                 ),
-                const SizedBox(height: 12),
-                PrimaryGoldPillButton(
-                  label: 'Contribuir Guild Boost (+500 XP)',
-                  svgIcon: ArcanaSvgIcons.flame,
-                  expand: true,
-                  onPressed: () async {
-                    await widget.controller.contributeGuildBoost(g.id, 500);
-                    if (mounted) setState(() {});
-                  },
-                ),
               ],
             ),
           ),

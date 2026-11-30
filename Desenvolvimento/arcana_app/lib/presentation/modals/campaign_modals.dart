@@ -1118,7 +1118,7 @@ class _CampaignApplicationModalState extends State<CampaignApplicationModal> {
     return ArcanaModalScaffold(
       svgIcon: ArcanaSvgIcons.feather,
       title: 'Candidatar-se: ${widget.campaign.title}',
-      subtitle: 'Sem ficha previa! Aguarde aprovacao do Mestre (@${widget.campaign.masterHandle})',
+      subtitle: 'Sem ficha previa! Aguarde aprovacao do Mestre (${widget.campaign.masterHandle})',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

@@ -10,6 +10,11 @@ import type {
   socialRespondFriendSchema,
 } from '../../schemas/sync_schemas';
 import { generateId } from '../../utils/crypto_jwt';
+import { sanitizeText } from '../../utils/sanitize';
+import {
+  extractPrivacyFromContactsJson,
+  stripPrivateMetaFromContactsJson,
+} from './setup_user_profile';
 import { executeUniversalRoll } from './universal_rpg_engine';
 
 export function buildDmChannelId(userA: string, userB: string): string {
@@ -52,7 +57,7 @@ export async function getSocialProfileUseCase(
     throw new AppError(404, 'PROFILE_NOT_FOUND', 'Perfil nao encontrado.');
   }
 
-  const [targetUser, targetMemberships, reqMemberships, allCampaigns, targetChars, allSystems] =
+  const [targetUser, targetMemberships, reqMemberships, allCampaigns, targetChars, allSystems, reqFriends] =
     await Promise.all([
       repo.findUserById(targetProfile.user_id),
       repo.listCampaignMembershipsByUser(targetProfile.user_id),
@@ -60,7 +65,14 @@ export async function getSocialProfileUseCase(
       repo.listCampaigns(),
       repo.listCharactersByUser(targetProfile.user_id),
       repo.listSystems(),
+      repo.listFriendships(requesterId),
     ]);
+
+  const isSelf = requesterId === targetProfile.user_id;
+  const isFriend = reqFriends.some(
+    (f) => f.friend_id === targetProfile.user_id && f.status === 'accepted',
+  );
+  const privacy = extractPrivacyFromContactsJson(targetProfile.contacts_json ?? '{}');
 
   const reqCmpIds = new Set(
     reqMemberships.filter((m) => m.status === 'active').map((m) => m.campaign_id),
@@ -74,7 +86,12 @@ export async function getSocialProfileUseCase(
     .map((c) => ({ id: c.id, title: c.title, mode: c.mode }));
 
   const targetCampaignsList = allCampaigns
-    .filter((c) => targetActiveIds.has(c.id) || c.owner_id === targetProfile.user_id)
+    .filter((c) => {
+      const participates = targetActiveIds.has(c.id) || c.owner_id === targetProfile.user_id;
+      if (!participates) return false;
+      if (isSelf || reqCmpIds.has(c.id)) return true;
+      return c.visibility !== 'privada' && privacy.allow_private_campaign_discovery;
+    })
     .map((c) => ({ id: c.id, title: c.title, system_id: c.system_id, owner_id: c.owner_id }));
 
   const sysCount = new Map<string, number>();
@@ -101,10 +118,17 @@ export async function getSocialProfileUseCase(
 
   let contacts: Record<string, string> = {};
   try {
-    contacts = JSON.parse(targetProfile.contacts_json ?? '{}') as Record<string, string>;
+    contacts = JSON.parse(
+      stripPrivateMetaFromContactsJson(targetProfile.contacts_json ?? '{}'),
+    ) as Record<string, string>;
   } catch {
     contacts = {};
   }
+
+  const canViewShowcase =
+    isSelf ||
+    privacy.showcase_privacy === 'public' ||
+    (privacy.showcase_privacy === 'friends' && isFriend);
 
   return {
     ok: true,
@@ -119,26 +143,38 @@ export async function getSocialProfileUseCase(
       reputation_points: targetProfile.reputation_points,
       created_at: targetUser?.created_at ?? '',
       contacts,
+      privacy: isSelf ? privacy : undefined,
     },
     mutual_campaigns: mutualCampaigns,
-    showcase: {
-      campaigns_as_player: targetMemberships.filter(
-        (m) => m.status === 'active' && m.table_role === 'jogador',
-      ).length,
-      campaigns_as_master: targetCampaignsList.filter(
-        (c) => c.owner_id === targetProfile.user_id,
-      ).length,
-      characters_count: targetChars.length,
-      systems_ranked: systemsRanked,
-      campaigns_list: targetCampaignsList,
-      characters_list: targetChars.map((ch) => ({
-        id: ch.id,
-        name: ch.name,
-        title: ch.title,
-        level: ch.level,
-        campaign_id: ch.campaign_id,
-      })),
-    },
+    showcase: canViewShowcase
+      ? {
+          restricted: false,
+          campaigns_as_player: targetMemberships.filter(
+            (m) => m.status === 'active' && m.table_role === 'jogador',
+          ).length,
+          campaigns_as_master: targetCampaignsList.filter(
+            (c) => c.owner_id === targetProfile.user_id,
+          ).length,
+          characters_count: targetChars.length,
+          systems_ranked: systemsRanked,
+          campaigns_list: targetCampaignsList,
+          characters_list: targetChars.map((ch) => ({
+            id: ch.id,
+            name: ch.name,
+            title: ch.title,
+            level: ch.level,
+            campaign_id: ch.campaign_id,
+          })),
+        }
+      : {
+          restricted: true,
+          campaigns_as_player: 0,
+          campaigns_as_master: 0,
+          characters_count: 0,
+          systems_ranked: [],
+          campaigns_list: [],
+          characters_list: [],
+        },
   };
 }
 
@@ -162,9 +198,10 @@ export async function addFriendUseCase(
 ) {
   const cleanHandle = input.username.replace(/^@+/, '').trim().toLowerCase();
 
-  const [targetProfile, requesterProfile] = await Promise.all([
+  const [targetProfile, requesterProfile, requesterFriends] = await Promise.all([
     repo.findProfileByUsername(cleanHandle),
     repo.findProfileByUserId(userId),
+    repo.listFriendships(userId),
   ]);
 
   if (!targetProfile) {
@@ -178,15 +215,57 @@ export async function addFriendUseCase(
     throw new AppError(400, 'SELF_FRIEND_INVALID', 'Voce nao pode adicionar a si mesmo como aliado.');
   }
 
+  const targetFriends = await repo.listFriendships(targetProfile.user_id);
+  const isBlocked =
+    targetFriends.some((f) => f.friend_id === userId && f.status === 'blocked') ||
+    requesterFriends.some((f) => f.friend_id === targetProfile.user_id && f.status === 'blocked');
+  if (isBlocked) {
+    throw new AppError(403, 'USER_BLOCKED', 'Nao e possivel enviar pedido de amizade a este usuario.');
+  }
+
+  const incomingFromTarget = requesterFriends.find(
+    (f) =>
+      f.friend_id === targetProfile.user_id &&
+      f.status === 'pending' &&
+      f.presence_activity === 'Aguardando resposta',
+  );
   const nowIso = new Date().toISOString();
+
+  if (incomingFromTarget) {
+    const acceptedForMe = {
+      user_id: userId,
+      friend_id: targetProfile.user_id,
+      friend_username: targetProfile.username,
+      friend_display_name: targetProfile.display_name,
+      status: 'accepted' as const,
+      presence_status: 'online' as const,
+      presence_activity: 'Aliado Confirmado',
+      updated_at: nowIso,
+    };
+    await Promise.all([
+      repo.addFriendship(acceptedForMe),
+      repo.addFriendship({
+        user_id: targetProfile.user_id,
+        friend_id: userId,
+        friend_username: requesterProfile?.username ?? 'heroi',
+        friend_display_name: requesterProfile?.display_name ?? 'Aventureiro',
+        status: 'accepted',
+        presence_status: 'online',
+        presence_activity: 'Aliado Confirmado',
+        updated_at: nowIso,
+      }),
+    ]);
+    return { ok: true, friendship: acceptedForMe };
+  }
+
   const sentRecord = {
     user_id: userId,
     friend_id: targetProfile.user_id,
     friend_username: targetProfile.username,
     friend_display_name: targetProfile.display_name,
-    status: 'accepted' as const,
+    status: 'pending' as const,
     presence_status: 'online' as const,
-    presence_activity: 'Na Taverna',
+    presence_activity: 'Solicitacao enviada',
     updated_at: nowIso,
   };
   await repo.addFriendship(sentRecord);
@@ -223,9 +302,35 @@ export async function respondFriendUseCase(
   repo: IArcanaRepository,
 ) {
   const nowIso = new Date().toISOString();
+  const [myFriends, peerFriends] = await Promise.all([
+    repo.listFriendships(userId),
+    repo.listFriendships(input.friend_user_id),
+  ]);
+
   if (input.decision === 'reject' || input.decision === 'remove') {
     await repo.removeFriendship(userId, input.friend_user_id);
+    const peerBlockedMe = peerFriends.some((f) => f.friend_id === userId && f.status === 'blocked');
+    if (!peerBlockedMe) {
+      await repo.removeFriendship(input.friend_user_id, userId);
+    }
     return { ok: true, status: input.decision };
+  }
+
+  const isBlockedByPeer = peerFriends.some(
+    (f) => f.friend_id === userId && f.status === 'blocked',
+  );
+  if (input.decision === 'accept') {
+    if (isBlockedByPeer) {
+      throw new AppError(403, 'USER_BLOCKED', 'Este usuario bloqueou interacoes.');
+    }
+    const existing = myFriends.find((f) => f.friend_id === input.friend_user_id);
+    if (!existing || existing.status !== 'pending' || existing.presence_activity === 'Solicitacao enviada') {
+      throw new AppError(
+        400,
+        'CANNOT_SELF_ACCEPT_OUTGOING',
+        'Apenas o destinatario do pedido de amizade pode aceitar a solicitacao.',
+      );
+    }
   }
 
   const peerProfile = await repo.findProfileByUserId(input.friend_user_id);
@@ -254,6 +359,11 @@ export async function respondFriendUseCase(
       presence_activity: 'Aliado Confirmado',
       updated_at: nowIso,
     });
+  } else {
+    const peerHadBlocked = peerFriends.some((f) => f.friend_id === userId && f.status === 'blocked');
+    if (!peerHadBlocked) {
+      await repo.removeFriendship(input.friend_user_id, userId);
+    }
   }
 
   const friends = await repo.listFriendships(userId);
@@ -265,6 +375,10 @@ export async function listDmMessagesUseCase(
   input: z.infer<typeof dmListMessagesSchema>,
   repo: IArcanaRepository,
 ) {
+  const peerFriends = await repo.listFriendships(input.peer_user_id);
+  if (peerFriends.some((f) => f.friend_id === userId && f.status === 'blocked')) {
+    throw new AppError(403, 'USER_BLOCKED_DM', 'Este usuario bloqueou mensagens diretas de voce.');
+  }
   const channelId = buildDmChannelId(userId, input.peer_user_id);
   const messages = await repo.listChatMessages(channelId);
   return { ok: true, channel_id: channelId, peer_user_id: input.peer_user_id, messages };
@@ -279,16 +393,37 @@ export async function sendDmMessageUseCase(
   if (input.peer_user_id === userId) {
     throw new AppError(400, 'SELF_DM_INVALID', 'Nao e possivel abrir DM consigo mesmo.');
   }
-  const peer = await repo.findUserById(input.peer_user_id);
+  const [peer, peerFriends, peerProfile, senderProfile] = await Promise.all([
+    repo.findUserById(input.peer_user_id),
+    repo.listFriendships(input.peer_user_id),
+    repo.findProfileByUserId(input.peer_user_id),
+    repo.findProfileByUserId(userId),
+  ]);
   if (!peer) throw new AppError(404, 'USER_NOT_FOUND', 'Destinatario nao localizado.');
 
-  const peerFriends = await repo.listFriendships(input.peer_user_id);
   const isBlocked = peerFriends.some((f) => f.friend_id === userId && f.status === 'blocked');
   if (isBlocked) {
     throw new AppError(403, 'USER_BLOCKED_DM', 'Este usuario bloqueou mensagens diretas de voce.');
   }
 
-  const senderProfile = await repo.findProfileByUserId(userId);
+  const peerPrivacy = extractPrivacyFromContactsJson(peerProfile?.contacts_json ?? '{}');
+  if (peerPrivacy.dm_privacy === 'friends') {
+    const isFriend = peerFriends.some((f) => f.friend_id === userId && f.status === 'accepted');
+    if (!isFriend) {
+      throw new AppError(403, 'DM_FRIENDS_ONLY', 'Este aventureiro aceita DMs apenas de aliados confirmados.');
+    }
+  } else if (peerPrivacy.dm_privacy === 'table_only') {
+    const [myMems, peerMems] = await Promise.all([
+      repo.listCampaignMembershipsByUser(userId),
+      repo.listCampaignMembershipsByUser(input.peer_user_id),
+    ]);
+    const myActive = new Set(myMems.filter((m) => m.status === 'active').map((m) => m.campaign_id));
+    const hasSharedTable = peerMems.some((m) => m.status === 'active' && myActive.has(m.campaign_id));
+    if (!hasSharedTable) {
+      throw new AppError(403, 'DM_TABLE_ONLY', 'Este aventureiro aceita DMs apenas de colegas da mesma mesa.');
+    }
+  }
+
   const senderHandle = senderProfile ? `@${senderProfile.username}` : '@heroi';
   const channelId = buildDmChannelId(userId, input.peer_user_id);
 
@@ -296,13 +431,14 @@ export async function sendDmMessageUseCase(
     ? executeUniversalRoll({ expression: input.roll_expression.trim(), label: 'ROLAGEM PRIVADA (DM)' })
     : null;
 
+  const cleanContent = sanitizeText(input.content, 600);
   const message = {
     id: generateId('dm'),
     channel_id: channelId,
     sender_id: userId,
     sender_handle: senderHandle,
     sender_role: userRole,
-    content: input.content.trim(),
+    content: cleanContent,
     reply_to_id: null,
     reply_preview: null,
     dice_roll_json: roll ? JSON.stringify(roll) : null,
@@ -316,7 +452,7 @@ export async function sendDmMessageUseCase(
     user_id: input.peer_user_id,
     category: 'social',
     title: `DM de ${senderHandle}`,
-    body: input.content.trim().slice(0, 80),
+    body: cleanContent.slice(0, 80),
     action_payload_json: JSON.stringify({ dm_peer_id: userId }),
     is_read: 0,
     created_at: new Date().toISOString(),
@@ -365,12 +501,14 @@ export async function upsertCharacterUseCase(
     : 'sys_universal';
 
   const nowIso = new Date().toISOString();
+  const clampedHp = Math.min(input.hp_current, input.hp_max);
+  const clampedAnima = Math.min(input.anima_current, input.anima_max);
   const character = {
     id: targetId,
     user_id: userId,
     campaign_id: campaign.id,
-    name: input.name.trim(),
-    title: input.title.trim(),
+    name: sanitizeText(input.name, 60),
+    title: sanitizeText(input.title, 60),
     system_id: safeSystemId,
     level: input.level,
     attributes_json: JSON.stringify({
@@ -379,14 +517,14 @@ export async function upsertCharacterUseCase(
       espirito: input.espirito,
       ...(input.custom_data?.attributes as Record<string, unknown> | undefined ?? {}),
     }),
-    slots_json: JSON.stringify(input.slots),
+    slots_json: JSON.stringify(input.slots.map((s) => sanitizeText(s, 120))),
     statuses_json: JSON.stringify({
-      hp_current: input.hp_current,
+      ...(input.custom_data ?? {}),
+      hp_current: clampedHp,
       hp_max: input.hp_max,
-      anima_current: input.anima_current,
+      anima_current: clampedAnima,
       anima_max: input.anima_max,
       exhaustion: input.exhaustion,
-      ...(input.custom_data ?? {}),
     }),
     updated_at: nowIso,
   };

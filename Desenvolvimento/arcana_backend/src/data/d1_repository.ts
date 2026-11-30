@@ -36,8 +36,15 @@ export class CloudflareD1Repository implements IArcanaRepository {
 
   async findUserByGoogleSubOrEmail(googleSub: string, email: string): Promise<UserRecord | null> {
     return this.db
-      .prepare('SELECT * FROM users WHERE google_sub = ?1 OR email = ?2 LIMIT 1')
-      .bind(googleSub, email)
+      .prepare('SELECT * FROM users WHERE google_sub = ?1 OR LOWER(email) = LOWER(?2) LIMIT 1')
+      .bind(googleSub, email.trim())
+      .first<UserRecord>();
+  }
+
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    return this.db
+      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?1) LIMIT 1')
+      .bind(email.trim())
       .first<UserRecord>();
   }
 
@@ -220,6 +227,15 @@ export class CloudflareD1Repository implements IArcanaRepository {
       .run();
   }
 
+  async revokeTrustedDevicesByUser(userId: string): Promise<void> {
+    await this.db
+      .prepare(
+        'UPDATE device_security SET is_trusted = 0, trusted_until = NULL, updated_at = ?1 WHERE user_id = ?2',
+      )
+      .bind(new Date().toISOString(), userId)
+      .run();
+  }
+
   async listBannedDevices(): Promise<DeviceSecurityRecord[]> {
     const res = await this.db
       .prepare('SELECT * FROM device_security WHERE is_hardware_banned = 1 ORDER BY updated_at DESC')
@@ -261,7 +277,14 @@ export class CloudflareD1Repository implements IArcanaRepository {
   }
 
   async listCampaigns(): Promise<CampaignRecord[]> {
-    const res = await this.db.prepare('SELECT * FROM campaigns ORDER BY created_at DESC').all<CampaignRecord>();
+    const res = await this.db
+      .prepare(
+        `SELECT c.*, COALESCE(up.username, '') AS owner_username
+         FROM campaigns c
+         LEFT JOIN user_profiles up ON up.user_id = c.owner_id
+         ORDER BY c.created_at DESC`,
+      )
+      .all<CampaignRecord>();
     return res.results;
   }
 
@@ -296,13 +319,28 @@ export class CloudflareD1Repository implements IArcanaRepository {
 
   async findCampaignByCode(code: string): Promise<CampaignRecord | null> {
     return this.db
-      .prepare('SELECT * FROM campaigns WHERE UPPER(quick_join_code) = UPPER(?1) LIMIT 1')
+      .prepare(
+        `SELECT c.*, COALESCE(up.username, '') AS owner_username
+         FROM campaigns c
+         LEFT JOIN user_profiles up ON up.user_id = c.owner_id
+         WHERE UPPER(c.quick_join_code) = UPPER(?1)
+         LIMIT 1`,
+      )
       .bind(code)
       .first<CampaignRecord>();
   }
 
   async findCampaignById(id: string): Promise<CampaignRecord | null> {
-    return this.db.prepare('SELECT * FROM campaigns WHERE id = ?1 LIMIT 1').bind(id).first<CampaignRecord>();
+    return this.db
+      .prepare(
+        `SELECT c.*, COALESCE(up.username, '') AS owner_username
+         FROM campaigns c
+         LEFT JOIN user_profiles up ON up.user_id = c.owner_id
+         WHERE c.id = ?1
+         LIMIT 1`,
+      )
+      .bind(id)
+      .first<CampaignRecord>();
   }
 
   async createCampaign(campaign: CampaignRecord, ownerMembership: CampaignMemberRecord): Promise<void> {
@@ -367,6 +405,20 @@ export class CloudflareD1Repository implements IArcanaRepository {
         campaign.last_activity_at ?? new Date().toISOString(),
         campaign.id,
       )
+      .run();
+  }
+
+  async touchCampaignActivity(campaignId: string, lastActivityAt: string): Promise<void> {
+    await this.db
+      .prepare('UPDATE campaigns SET last_activity_at = ?1, is_inactive_archived = 0 WHERE id = ?2')
+      .bind(lastActivityAt, campaignId)
+      .run();
+  }
+
+  async markCampaignInactiveArchived(campaignId: string): Promise<void> {
+    await this.db
+      .prepare('UPDATE campaigns SET is_inactive_archived = 1 WHERE id = ?1')
+      .bind(campaignId)
       .run();
   }
 
@@ -551,6 +603,14 @@ export class CloudflareD1Repository implements IArcanaRepository {
     return res.results;
   }
 
+  async countSystemsByAuthor(authorId: string): Promise<number> {
+    const res = await this.db
+      .prepare("SELECT COUNT(*) AS total FROM systems WHERE author_id = ?1 AND id != 'sys_universal'")
+      .bind(authorId)
+      .first<{ total: number }>();
+    return res?.total ?? 0;
+  }
+
   async createSystem(system: SystemRecord): Promise<void> {
     await this.db
       .prepare(
@@ -675,7 +735,14 @@ export class CloudflareD1Repository implements IArcanaRepository {
   }
 
   async listGuilds(): Promise<GuildRecord[]> {
-    const res = await this.db.prepare('SELECT * FROM guilds ORDER BY member_count DESC').all<GuildRecord>();
+    const res = await this.db
+      .prepare(
+        `SELECT g.*, COALESCE(up.username, '') AS leader_username
+         FROM guilds g
+         LEFT JOIN user_profiles up ON up.user_id = g.leader_id
+         ORDER BY g.member_count DESC`,
+      )
+      .all<GuildRecord>();
     return res.results;
   }
 
@@ -764,6 +831,46 @@ export class CloudflareD1Repository implements IArcanaRepository {
       .prepare('SELECT * FROM forum_topics WHERE id = ?1 LIMIT 1')
       .bind(topicId)
       .first<ForumTopicRecord>();
+  }
+
+  async voteForumTopic(
+    topicId: string,
+    userId: string,
+  ): Promise<{ topic: ForumTopicRecord; voted: boolean } | null> {
+    const topic = await this.db
+      .prepare('SELECT * FROM forum_topics WHERE id = ?1 LIMIT 1')
+      .bind(topicId)
+      .first<ForumTopicRecord>();
+    if (!topic) return null;
+
+    const existing = await this.db
+      .prepare('SELECT 1 AS ok FROM forum_votes WHERE topic_id = ?1 AND user_id = ?2 LIMIT 1')
+      .bind(topicId, userId)
+      .first<{ ok: number }>();
+
+    let voted: boolean;
+    if (existing) {
+      await this.db.batch([
+        this.db.prepare('DELETE FROM forum_votes WHERE topic_id = ?1 AND user_id = ?2').bind(topicId, userId),
+        this.db.prepare('UPDATE forum_topics SET upvotes = MAX(0, upvotes - 1) WHERE id = ?1').bind(topicId),
+      ]);
+      voted = false;
+    } else {
+      await this.db.batch([
+        this.db
+          .prepare('INSERT INTO forum_votes (topic_id, user_id, created_at) VALUES (?1, ?2, ?3)')
+          .bind(topicId, userId, new Date().toISOString()),
+        this.db.prepare('UPDATE forum_topics SET upvotes = upvotes + 1 WHERE id = ?1').bind(topicId),
+      ]);
+      voted = true;
+    }
+
+    const updated = await this.db
+      .prepare('SELECT * FROM forum_topics WHERE id = ?1 LIMIT 1')
+      .bind(topicId)
+      .first<ForumTopicRecord>();
+    if (!updated) return null;
+    return { topic: updated, voted };
   }
 
   async listForumComments(topicId: string): Promise<ForumCommentRecord[]> {
@@ -1073,6 +1180,25 @@ export class CloudflareD1Repository implements IArcanaRepository {
     const res = await this.db
       .prepare("SELECT * FROM p2p_signals WHERE campaign_id = ?1 AND signal_type = 'presence' ORDER BY created_at DESC")
       .bind(campaignId)
+      .all<P2pSignalRecord>();
+    return res.results;
+  }
+
+  async listP2pSignalsForPeer(
+    campaignId: string,
+    toPeerId: string,
+    sinceIso: string,
+  ): Promise<P2pSignalRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM p2p_signals
+         WHERE campaign_id = ?1
+           AND signal_type != 'presence'
+           AND (to_peer_id = ?2 OR to_peer_id = 'all')
+           AND created_at >= ?3
+         ORDER BY created_at ASC`,
+      )
+      .bind(campaignId, toPeerId, sinceIso)
       .all<P2pSignalRecord>();
     return res.results;
   }

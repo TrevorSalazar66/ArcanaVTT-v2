@@ -54,6 +54,7 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
   public characters = new Map<string, CharacterRecord>();
   public reports: UniversalReportRecord[] = [];
   public p2pSignals: P2pSignalRecord[] = [];
+  public forumVotes = new Set<string>();
 
   constructor(options?: { withTestFixtures?: boolean }) {
     this.seedCanonicalBase();
@@ -281,8 +282,17 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
   }
 
   async findUserByGoogleSubOrEmail(googleSub: string, email: string): Promise<UserRecord | null> {
+    const normEmail = email.trim().toLowerCase();
     for (const user of this.users.values()) {
-      if (user.google_sub === googleSub || user.email === email) return user;
+      if (user.google_sub === googleSub || user.email.trim().toLowerCase() === normEmail) return user;
+    }
+    return null;
+  }
+
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    const normEmail = email.trim().toLowerCase();
+    for (const user of this.users.values()) {
+      if (user.email.trim().toLowerCase() === normEmail) return user;
     }
     return null;
   }
@@ -399,6 +409,15 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
     this.devices.set(record.device_fingerprint, record);
   }
 
+  async revokeTrustedDevicesByUser(userId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    for (const [fp, d] of this.devices.entries()) {
+      if (d.user_id === userId && d.is_trusted === 1) {
+        this.devices.set(fp, { ...d, is_trusted: 0, trusted_until: null, updated_at: nowIso });
+      }
+    }
+  }
+
   async listBannedDevices(): Promise<DeviceSecurityRecord[]> {
     return Array.from(this.devices.values()).filter((d) => d.is_hardware_banned === 1);
   }
@@ -422,8 +441,16 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
     }
   }
 
+  private enrichCampaign(c: CampaignRecord): CampaignRecord {
+    const profile = this.profiles.get(c.owner_id);
+    return {
+      ...c,
+      owner_username: c.owner_username ?? profile?.username ?? '',
+    };
+  }
+
   async listCampaigns(): Promise<CampaignRecord[]> {
-    return Array.from(this.campaigns.values());
+    return Array.from(this.campaigns.values()).map((c) => this.enrichCampaign(c));
   }
 
   async listCampaignMembershipsByUser(userId: string): Promise<CampaignMemberRecord[]> {
@@ -452,13 +479,14 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
   async findCampaignByCode(code: string): Promise<CampaignRecord | null> {
     const norm = code.trim().toUpperCase();
     for (const c of this.campaigns.values()) {
-      if (c.quick_join_code.toUpperCase() === norm) return c;
+      if (c.quick_join_code.toUpperCase() === norm) return this.enrichCampaign(c);
     }
     return null;
   }
 
   async findCampaignById(id: string): Promise<CampaignRecord | null> {
-    return this.campaigns.get(id) ?? null;
+    const found = this.campaigns.get(id);
+    return found ? this.enrichCampaign(found) : null;
   }
 
   async createCampaign(campaign: CampaignRecord, ownerMembership: CampaignMemberRecord): Promise<void> {
@@ -468,6 +496,27 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
 
   async updateCampaign(campaign: CampaignRecord): Promise<void> {
     this.campaigns.set(campaign.id, campaign);
+  }
+
+  async touchCampaignActivity(campaignId: string, lastActivityAt: string): Promise<void> {
+    const cmp = this.campaigns.get(campaignId);
+    if (cmp) {
+      this.campaigns.set(campaignId, {
+        ...cmp,
+        last_activity_at: lastActivityAt,
+        is_inactive_archived: 0,
+      });
+    }
+  }
+
+  async markCampaignInactiveArchived(campaignId: string): Promise<void> {
+    const cmp = this.campaigns.get(campaignId);
+    if (cmp) {
+      this.campaigns.set(campaignId, {
+        ...cmp,
+        is_inactive_archived: 1,
+      });
+    }
   }
 
   async upsertCampaignMember(member: CampaignMemberRecord): Promise<void> {
@@ -578,6 +627,14 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
     return Array.from(this.systems.values()).filter((s) => s.id !== 'sys_universal');
   }
 
+  async countSystemsByAuthor(authorId: string): Promise<number> {
+    let count = 0;
+    for (const s of this.systems.values()) {
+      if (s.author_id === authorId && s.id !== 'sys_universal') count += 1;
+    }
+    return count;
+  }
+
   async createSystem(system: SystemRecord): Promise<void> {
     this.systems.set(system.id, system);
   }
@@ -628,7 +685,10 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
   }
 
   async listGuilds(): Promise<GuildRecord[]> {
-    return [...this.guilds];
+    return this.guilds.map((g) => ({
+      ...g,
+      leader_username: g.leader_username ?? this.profiles.get(g.leader_id)?.username ?? '',
+    }));
   }
 
   async createGuild(guild: GuildRecord): Promise<void> {
@@ -665,6 +725,26 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
     if (!topic) return null;
     topic.upvotes += delta;
     return topic;
+  }
+
+  async voteForumTopic(
+    topicId: string,
+    userId: string,
+  ): Promise<{ topic: ForumTopicRecord; voted: boolean } | null> {
+    const topic = this.topics.find((t) => t.id === topicId);
+    if (!topic) return null;
+    const voteKey = `${topicId}:${userId}`;
+    let voted: boolean;
+    if (this.forumVotes.has(voteKey)) {
+      this.forumVotes.delete(voteKey);
+      topic.upvotes = Math.max(0, topic.upvotes - 1);
+      voted = false;
+    } else {
+      this.forumVotes.add(voteKey);
+      topic.upvotes += 1;
+      voted = true;
+    }
+    return { topic, voted };
   }
 
   async listForumComments(topicId: string): Promise<ForumCommentRecord[]> {
@@ -809,6 +889,20 @@ export class InMemoryArcanaRepository implements IArcanaRepository {
   async listP2pPresenceByCampaign(campaignId: string): Promise<P2pSignalRecord[]> {
     return this.p2pSignals.filter(
       (s) => s.campaign_id === campaignId && s.signal_type === 'presence',
+    );
+  }
+
+  async listP2pSignalsForPeer(
+    campaignId: string,
+    toPeerId: string,
+    sinceIso: string,
+  ): Promise<P2pSignalRecord[]> {
+    return this.p2pSignals.filter(
+      (s) =>
+        s.campaign_id === campaignId &&
+        s.signal_type !== 'presence' &&
+        (s.to_peer_id === toPeerId || s.to_peer_id === 'all') &&
+        s.created_at >= sinceIso,
     );
   }
 

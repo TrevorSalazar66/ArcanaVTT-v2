@@ -837,7 +837,20 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
   }
 
   void _initMahjong() {
-    const syms = ['SOL', 'LUA', 'SOL', 'LUA', 'BOMBA', 'CHAVE', 'CHAVE', 'BOMBA', 'RUNA', 'RUNA', 'ESCUDO', 'ESCUDO'];
+    final syms = [
+      'SOL',
+      'LUA',
+      'SOL',
+      'LUA',
+      'BOMBA',
+      'CHAVE',
+      'CHAVE',
+      'BOMBA',
+      'RUNA',
+      'RUNA',
+      'ESCUDO',
+      'ESCUDO',
+    ]..shuffle(math.Random());
     _mahjongTiles = List.generate(12, (i) {
       return {
         'id': i,
@@ -1107,6 +1120,7 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
 
     final first = _mahjongTiles[_firstPickIdx!];
     if (first['sym'] == tile['sym']) {
+      var allMatched = false;
       setState(() {
         first['matched'] = true;
         tile['matched'] = true;
@@ -1115,7 +1129,13 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
           _firstPairRevealed = true;
         }
         _firstPickIdx = null;
+        allMatched = _mahjongTiles
+            .where((t) => t['isBomb'] != true)
+            .every((t) => t['matched'] == true);
       });
+      if (allMatched) {
+        _fireTrigger('mahjong_won', {'mines_hit': _minesLogCount});
+      }
     } else {
       setState(() => _firstPickIdx = null);
     }
@@ -1139,8 +1159,10 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
           }).toList(),
         ),
         const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 6,
+          runSpacing: 6,
           children: List.generate(expected.length.clamp(1, 50), (i) {
             final ch = i < attempt.length ? attempt[i] : '_';
             final exact = i < attempt.length && attempt[i] == expected[i];
@@ -1151,9 +1173,8 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
                     ? p.goldPrimary
                     : p.crimson;
             return Container(
-              margin: const EdgeInsets.symmetric(horizontal: 4),
-              width: 42,
-              height: 48,
+              width: 38,
+              height: 44,
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: p.surfaceElevated,
@@ -1167,7 +1188,7 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
                 ch,
                 style: TextStyle(
                   fontFamily: 'Cinzel',
-                  fontSize: 18,
+                  fontSize: 16,
                   fontWeight: FontWeight.w700,
                   color: p.textPrimary,
                 ),
@@ -1188,10 +1209,10 @@ class _InteractiveSceneStageModalState extends State<InteractiveSceneStageModal>
           HeraldicCard(
             child: Text(
               _vaultHints == 1
-                  ? 'Pista Nv.1: Comeca com "${expected[0]}"'
+                  ? 'Pista Nv.1: Possui ${expected.length} slots e comeca com "${expected[0]}".'
                   : _vaultHints == 2
-                      ? 'Pista Nv.2: Contem os simbolos ${expected.split('').reversed.join('-')}'
-                      : 'Pista Nv.3 (Revelacao): A combinacao mestra e $expected',
+                      ? 'Pista Nv.2: Contem ${expected.split('').toSet().length} simbolos distintos.'
+                      : 'Pista Nv.3: Posicao ${expected.length} e "${expected[expected.length - 1]}" · ${(widget.scene.modelData['hint'] ?? 'Verifique as pistas narrativas da cena.')}',
               style: TextStyle(color: p.goldHighlight, fontSize: 12.5),
             ),
           ),

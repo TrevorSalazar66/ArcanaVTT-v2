@@ -77,14 +77,16 @@ class _SystemsTabScreenState extends State<SystemsTabScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        PrimaryGoldPillButton(
-          label: 'Forjar Sistema (Key de Criacao / Admin)',
-          svgIcon: ArcanaSvgIcons.sparkles,
-          expand: true,
-          onPressed: () => showArcanaModal(context,
-            builder: (_) => SystemForgeModal(controller: ctrl),
+        if (RbacGuard.canForgeCampaign(ctrl.currentUser.role))
+          PrimaryGoldPillButton(
+            label: 'Forjar Sistema Dinamico (Gratuito)',
+            svgIcon: ArcanaSvgIcons.sparkles,
+            expand: true,
+            onPressed: () => showArcanaModal(
+              context,
+              builder: (_) => SystemForgeModal(controller: ctrl),
+            ),
           ),
-        ),
         const SizedBox(height: 16),
         if (filtered.isEmpty)
           HeraldicCard(

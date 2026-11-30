@@ -15,6 +15,7 @@ import type {
 } from '../../schemas/sync_schemas';
 import type { AuthenticatedUser } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
+import { sanitizeText } from '../../utils/sanitize';
 import { executeUniversalRoll, parseChatCommand } from './universal_rpg_engine';
 
 function guildBenefitsForLevel(level: number) {
@@ -28,6 +29,20 @@ function guildBenefitsForLevel(level: number) {
   };
 }
 
+function extractCampaignIdFromChannel(
+  channelId: string,
+  explicitCampaignId?: string,
+): string | null {
+  if (explicitCampaignId && explicitCampaignId.trim().length > 0) {
+    return explicitCampaignId.trim();
+  }
+  if (channelId.startsWith('cmp:')) {
+    const parts = channelId.split(':');
+    return parts[1]?.trim() || null;
+  }
+  return null;
+}
+
 export async function getCommunitiesOverviewUseCase(
   authUser: AuthenticatedUser,
   input: z.infer<typeof communitiesOverviewSchema>,
@@ -37,15 +52,45 @@ export async function getCommunitiesOverviewUseCase(
     throw new AppError(403, 'FORBIDDEN_DM_CHANNEL', 'Use o modulo privado de DMs para conversar 1-a-1.');
   }
 
-  const [guilds, forumTopics, rawMessages, announcements] = await Promise.all([
+  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  const campaignId = extractCampaignIdFromChannel(input.channel_id, input.campaign_id);
+  let canSeeGmRolls = authUser.role === 'mestre' || isPlatformAdmin;
+
+  if (campaignId) {
+    const [campaign, membership] = await Promise.all([
+      repo.findCampaignById(campaignId),
+      repo.findCampaignMember(campaignId, authUser.userId),
+    ]);
+    if (!campaign) {
+      throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha do canal nao encontrada.');
+    }
+    const isActiveMember =
+      campaign.owner_id === authUser.userId ||
+      membership?.status === 'active' ||
+      isPlatformAdmin;
+    if (!isActiveMember) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_CAMPAIGN_CHANNEL',
+        'Apenas membros ativos desta campanha podem ler seus canais.',
+      );
+    }
+    // Regra de Rebaixamento Local: apenas o Mestre/Auxiliar desta campanha ou Admin enxerga /gmroll
+    canSeeGmRolls =
+      campaign.owner_id === authUser.userId ||
+      (membership?.status === 'active' &&
+        (membership.table_role === 'mestre' || membership.table_role === 'assistente_mestre')) ||
+      isPlatformAdmin;
+  }
+
+  const [guilds, forumTopics, rawMessages, announcements, userProfile] = await Promise.all([
     repo.listGuilds(),
     repo.listForumTopics(),
     repo.listChatMessages(input.channel_id),
     repo.listAnnouncements(),
+    repo.findProfileByUserId(authUser.userId),
   ]);
 
-  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
-  const userProfile = await repo.findProfileByUserId(authUser.userId);
   const myHandle = userProfile?.username.toLowerCase() ?? '';
 
   const messages = rawMessages.filter((m) => {
@@ -54,14 +99,10 @@ export async function getCommunitiesOverviewUseCase(
       const meta = JSON.parse(m.dice_roll_json) as Record<string, unknown>;
       if (meta.msg_type === 'whisper') {
         const target = String(meta.whisper_target ?? '').toLowerCase();
-        return m.sender_id === authUser.userId || target === myHandle || isPlatformAdmin;
+        return m.sender_id === authUser.userId || target === myHandle;
       }
       if (meta.msg_type === 'gmroll') {
-        return (
-          m.sender_id === authUser.userId ||
-          authUser.role === 'mestre' ||
-          isPlatformAdmin
-        );
+        return m.sender_id === authUser.userId || canSeeGmRolls;
       }
       return true;
     } catch {
@@ -108,9 +149,9 @@ export async function createForumTopicUseCase(
     id: generateId('top'),
     author_id: authUser.userId,
     author_handle: handle,
-    category: input.category,
-    title: input.title,
-    content: input.content,
+    category: sanitizeText(input.category, 40),
+    title: sanitizeText(input.title, 120),
+    content: sanitizeText(input.content, 1500),
     upvotes: 1,
     replies_count: 0,
     pinned: 0,
@@ -122,15 +163,15 @@ export async function createForumTopicUseCase(
 }
 
 export async function upvoteForumTopicUseCase(
+  userId: string,
   topicId: string,
-  delta: number,
   repo: IArcanaRepository,
 ) {
-  const updated = await repo.upvoteForumTopic(topicId, delta);
-  if (!updated) {
+  const result = await repo.voteForumTopic(topicId, userId);
+  if (!result) {
     throw new AppError(404, 'TOPIC_NOT_FOUND', 'Topico nao localizado.');
   }
-  return { ok: true, topic: updated };
+  return { ok: true, topic: result.topic, voted: result.voted };
 }
 
 export async function getForumTopicDetailUseCase(
@@ -182,36 +223,73 @@ export async function sendChatMessageUseCase(
 
   let effectiveRole: string = authUser.role;
   let autoApprove = false;
-  if (input.campaign_id) {
-    const campaign = await repo.findCampaignById(input.campaign_id);
-    if (campaign) {
-      const mem = await repo.findCampaignMember(campaign.id, authUser.userId);
-      if (campaign.owner_id === authUser.userId) effectiveRole = 'mestre';
-      else if (mem?.table_role) effectiveRole = mem.table_role;
-      try {
-        const st = JSON.parse(campaign.state_json) as Record<string, unknown>;
-        autoApprove = Boolean(st.auto_approve_actions);
-      } catch {
-        autoApprove = false;
-      }
+  const resolvedCampaignId = extractCampaignIdFromChannel(input.channel_id, input.campaign_id);
+  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  if (resolvedCampaignId) {
+    const campaign = await repo.findCampaignById(resolvedCampaignId);
+    if (!campaign) {
+      throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha nao encontrada.');
     }
+    const mem = await repo.findCampaignMember(campaign.id, authUser.userId);
+    if (campaign.owner_id !== authUser.userId && mem?.status !== 'active' && !isPlatformAdmin) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_CAMPAIGN_CHANNEL',
+        'Apenas participantes ativos da mesa podem enviar mensagens neste canal.',
+      );
+    }
+    if (campaign.owner_id === authUser.userId) effectiveRole = 'mestre';
+    else if (mem?.table_role) effectiveRole = mem.table_role;
+    else if (isPlatformAdmin) effectiveRole = authUser.role;
+    else effectiveRole = 'jogador';
+
+    try {
+      const st = JSON.parse(campaign.state_json) as Record<string, unknown>;
+      autoApprove = Boolean(st.auto_approve_actions);
+    } catch {
+      autoApprove = false;
+    }
+    await repo.touchCampaignActivity(campaign.id, new Date().toISOString());
+  }
+
+  if (
+    (input.persona === 'narrador' || input.persona === 'npc') &&
+    effectiveRole === 'jogador' &&
+    !isPlatformAdmin
+  ) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_GM_PERSONA',
+      'Apenas o Mestre ou Auxiliar da mesa pode narrar ou falar como NPC.',
+    );
   }
 
   let replyPreview: string | null = null;
   if (input.reply_to_id) {
     const parent = await repo.findChatMessageById(input.reply_to_id);
     if (parent) {
+      if (parent.channel_id !== input.channel_id) {
+        throw new AppError(
+          403,
+          'FORBIDDEN_CROSS_CHANNEL_REPLY',
+          'Nao e permitido citar mensagem de outro canal.',
+        );
+      }
       replyPreview = `${parent.sender_handle}: ${parent.content.slice(0, 48)}`;
     }
   }
 
-  const parsedCmd = parseChatCommand(input.content, senderHandle, effectiveRole);
+  const parsedCmd = parseChatCommand(
+    sanitizeText(input.content, 600),
+    senderHandle,
+    effectiveRole,
+  );
 
   let rollData = parsedCmd.rollResult;
   if (!rollData && input.with_3d6_roll) {
     rollData = executeUniversalRoll({
       expression: input.roll_expression?.trim() || '3d6',
-      label: input.roll_label ?? 'ROLAGEM NA TAVERNA',
+      label: input.roll_label ? sanitizeText(input.roll_label, 60) : 'ROLAGEM NA TAVERNA',
     });
   }
 
@@ -220,13 +298,13 @@ export async function sendChatMessageUseCase(
     finalActionCard = { ...finalActionCard, status: 'approved' };
   }
 
+  const cleanNpcName = parsedCmd.npcName ?? (input.npc_name ? sanitizeText(input.npc_name, 60) : undefined);
+
   const metadata: Record<string, unknown> = {
     ...(rollData ?? {}),
     msg_type: parsedCmd.msgType === 'ic' && input.persona !== 'ic' ? input.persona : parsedCmd.msgType,
     persona: input.persona,
-    ...(parsedCmd.npcName || input.npc_name
-      ? { npc_name: parsedCmd.npcName ?? input.npc_name }
-      : {}),
+    ...(cleanNpcName ? { npc_name: cleanNpcName } : {}),
     ...(parsedCmd.whisperTargetHandle ? { whisper_target: parsedCmd.whisperTargetHandle } : {}),
     ...(finalActionCard ? { action_card: finalActionCard } : {}),
   };
@@ -273,6 +351,13 @@ export async function moderateChatActionCardUseCase(
 
   const msg = await repo.findChatMessageById(input.message_id);
   if (!msg) throw new AppError(404, 'MESSAGE_NOT_FOUND', 'Mensagem nao localizada.');
+  if (msg.channel_id.startsWith('cmp:') && !msg.channel_id.startsWith(`cmp:${campaign.id}`)) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_CROSS_CAMPAIGN',
+      'Este cartao pertence a outra campanha.',
+    );
+  }
 
   let meta: Record<string, unknown> = {};
   try {
@@ -281,10 +366,19 @@ export async function moderateChatActionCardUseCase(
     meta = {};
   }
   const card = (meta.action_card as Record<string, unknown> | undefined) ?? {};
+  if (card.status === 'approved' || card.status === 'rejected') {
+    throw new AppError(
+      409,
+      'ACTION_ALREADY_MODERATED',
+      'Este cartao de acao ja foi moderado anteriormente.',
+    );
+  }
   card.status = input.decision;
   meta.action_card = card;
 
-  if (input.decision === 'approved' && Number(card.hours_advance ?? 0) > 0) {
+  const rawHours = Number(card.hours_advance ?? 0);
+  const hoursAdvance = Number.isFinite(rawHours) ? Math.min(240, Math.max(0, rawHours)) : 0;
+  if (input.decision === 'approved' && hoursAdvance > 0) {
     try {
       const cmpState = JSON.parse(campaign.state_json) as Record<string, unknown>;
       const clock = (cmpState.world_clock as Record<string, unknown> | undefined) ?? {
@@ -293,7 +387,7 @@ export async function moderateChatActionCardUseCase(
         month: 1,
         year: 1,
       };
-      const curHour = Number(clock.hour ?? 8) + Number(card.hours_advance ?? 0);
+      const curHour = Number(clock.hour ?? 8) + hoursAdvance;
       clock.day = Number(clock.day ?? 1) + Math.floor(curHour / 24);
       clock.hour = curHour % 24;
       cmpState.world_clock = clock;
@@ -304,6 +398,44 @@ export async function moderateChatActionCardUseCase(
       });
     } catch {
       // ignora erro de parse
+    }
+  }
+
+  if (input.decision === 'approved') {
+    const isLongRest = card.card_type === 'rest' && card.subtype === 'longo';
+    const rawHeal = Number(card.heal_amount ?? 0);
+    const healAmount = Number.isFinite(rawHeal)
+      ? Math.min(100, Math.max(0, Math.round(rawHeal)))
+      : 0;
+    if (isLongRest || healAmount > 0) {
+      const char = await repo.findCharacterByUserAndCampaign(msg.sender_id, campaign.id);
+      if (char) {
+        try {
+          const st = JSON.parse(char.statuses_json) as Record<string, unknown>;
+          const hpMax = Number(st.hp_max ?? 20);
+          const animaMax = Number(st.anima_max ?? 10);
+          if (isLongRest) {
+            st.hp_current = hpMax;
+            st.anima_current = animaMax;
+            st.exhaustion = Math.max(0, Number(st.exhaustion ?? 0) - 1);
+          } else {
+            st.hp_current = Math.min(hpMax, Number(st.hp_current ?? hpMax) + healAmount);
+            if (card.card_type === 'rest') {
+              st.anima_current = Math.min(
+                animaMax,
+                Number(st.anima_current ?? animaMax) + Math.ceil(healAmount / 2),
+              );
+            }
+          }
+          await repo.upsertCharacter({
+            ...char,
+            statuses_json: JSON.stringify(st),
+            updated_at: new Date().toISOString(),
+          });
+        } catch {
+          // ignora erro de parse na ficha
+        }
+      }
     }
   }
 
@@ -326,10 +458,22 @@ export async function deleteChatMessageUseCase(
   const msg = await repo.findChatMessageById(messageId);
   if (!msg) throw new AppError(404, 'MESSAGE_NOT_FOUND', 'Mensagem nao localizada.');
 
+  if (
+    msg.channel_id.startsWith('dm:') &&
+    msg.sender_id !== authUser.userId &&
+    authUser.role !== 'superadmin'
+  ) {
+    throw new AppError(403, 'FORBIDDEN', 'Sem permissao para apagar mensagem privada alheia.');
+  }
+
   let isTableMaster = false;
   if (campaignId) {
     const cmp = await repo.findCampaignById(campaignId);
-    isTableMaster = cmp?.owner_id === authUser.userId;
+    isTableMaster = Boolean(
+      cmp &&
+        cmp.owner_id === authUser.userId &&
+        msg.channel_id.startsWith(`cmp:${cmp.id}`),
+    );
   }
 
   if (
@@ -355,6 +499,13 @@ export async function clearChatChannelUseCase(
   if (cmp.owner_id !== authUser.userId && authUser.role !== 'superadmin') {
     throw new AppError(403, 'FORBIDDEN_TABLE_MASTER', 'Apenas o Mestre dono da mesa pode limpar o historico.');
   }
+  if (authUser.role !== 'superadmin' && !channelId.startsWith(`cmp:${cmp.id}`)) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_CHANNEL_SCOPE',
+      'Este canal nao pertence a campanha informada.',
+    );
+  }
   await repo.clearChatChannel(channelId);
   return { ok: true, channel_id: channelId };
 }
@@ -379,16 +530,16 @@ export async function createGuildUseCase(
   const guild = {
     id: generateId('gld'),
     leader_id: authUser.userId,
-    name: input.name.trim(),
+    name: sanitizeText(input.name, 60),
     tag: cleanTag,
-    description: input.description.trim(),
+    description: sanitizeText(input.description, 300),
     member_count: 1,
     active_tables_count: 0,
     boost_points: 0,
-    boost_goal: 1000,
+    boost_goal: 0,
     shared_world_json: JSON.stringify({
-      world: input.shared_world_name.trim(),
-      season: input.current_season.trim(),
+      world: sanitizeText(input.shared_world_name, 60),
+      season: sanitizeText(input.current_season, 60),
       ...benefits,
       clans: [],
       wiki: [],
@@ -402,52 +553,17 @@ export async function createGuildUseCase(
 }
 
 /**
- * Guild Boost real com subida automática de Nível (1 a 5) e desbloqueio de limites.
+ * Recurso Guild Boost (financiamento pago) desativado conforme regra de versão gratuita.
  */
 export async function boostGuildUseCase(
-  input: z.infer<typeof guildsBoostSchema>,
-  repo: IArcanaRepository,
+  _input: z.infer<typeof guildsBoostSchema>,
+  _repo: IArcanaRepository,
 ) {
-  const all = await repo.listGuilds();
-  const current = all.find((g) => g.id === input.guild_id);
-  if (!current) {
-    throw new AppError(404, 'GUILD_NOT_FOUND', 'Guilda nao localizada.');
-  }
-
-  let worldObj: Record<string, unknown> = {};
-  try {
-    worldObj = JSON.parse(current.shared_world_json) as Record<string, unknown>;
-  } catch {
-    worldObj = {};
-  }
-
-  let level = Number(worldObj.level ?? 1);
-  let boostPoints = current.boost_points + input.points;
-  let boostGoal = current.boost_goal;
-
-  while (boostPoints >= boostGoal && level < 5) {
-    boostPoints -= boostGoal;
-    level += 1;
-    boostGoal += 500;
-  }
-  if (level >= 5 && boostPoints > boostGoal) {
-    boostPoints = boostGoal;
-  }
-
-  const nextWorld = {
-    ...worldObj,
-    ...guildBenefitsForLevel(level),
-  };
-
-  const updated = {
-    ...current,
-    boost_points: boostPoints,
-    boost_goal: boostGoal,
-    shared_world_json: JSON.stringify(nextWorld),
-  };
-
-  await repo.updateGuild(updated);
-  return { ok: true, guild: updated, leveled_up_to: level };
+  throw new AppError(
+    403,
+    'PAID_FEATURE_DISABLED',
+    'Guild Boost e uma funcao paga desativada neste ambiente gratuito.',
+  );
 }
 
 export async function updateGuildWorldUseCase(
@@ -458,13 +574,13 @@ export async function updateGuildWorldUseCase(
   const all = await repo.listGuilds();
   const current = all.find((g) => g.id === input.guild_id);
   if (!current) throw new AppError(404, 'GUILD_NOT_FOUND', 'Guilda nao localizada.');
-  if (
-    current.leader_id !== authUser.userId &&
-    authUser.role !== 'mestre' &&
-    authUser.role !== 'admin' &&
-    authUser.role !== 'superadmin'
-  ) {
-    throw new AppError(403, 'FORBIDDEN', 'Apenas o Anfitriao ou Mestres autorizados editam a World Wiki / Clas.');
+  const isAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  if (current.leader_id !== authUser.userId && !isAdmin) {
+    throw new AppError(
+      403,
+      'FORBIDDEN',
+      'Apenas o Anfitriao criador da guilda ou Administradores editam a World Wiki / Clas.',
+    );
   }
 
   let prevWorld: Record<string, unknown> = {};
@@ -474,9 +590,39 @@ export async function updateGuildWorldUseCase(
     prevWorld = {};
   }
 
+  const nextWorld: Record<string, unknown> = { ...prevWorld };
+  const patch = input.world_patch;
+  if (typeof patch.world === 'string') {
+    nextWorld.world = sanitizeText(patch.world, 80);
+  }
+  if (typeof patch.season === 'string') {
+    nextWorld.season = sanitizeText(patch.season, 80);
+  }
+  if (Array.isArray(patch.clans)) {
+    const maxClans = Number(prevWorld.max_clans ?? 1);
+    if (patch.clans.length > maxClans) {
+      throw new AppError(
+        400,
+        'GUILD_CLAN_LIMIT',
+        `Limite maximo de ${maxClans} cla(s) por guilda atingido.`,
+      );
+    }
+    nextWorld.clans = patch.clans;
+  }
+  if (Array.isArray(patch.wiki)) {
+    nextWorld.wiki = patch.wiki.slice(0, 60);
+  }
+  if (Array.isArray(patch.channels)) {
+    const maxChannels = Number(prevWorld.max_channels ?? 3);
+    nextWorld.channels = (patch.channels as unknown[])
+      .map((c) => sanitizeText(String(c ?? ''), 40))
+      .filter((c) => c.length > 0)
+      .slice(0, maxChannels);
+  }
+
   const updated = {
     ...current,
-    shared_world_json: JSON.stringify({ ...prevWorld, ...input.world_patch }),
+    shared_world_json: JSON.stringify(nextWorld),
   };
   await repo.updateGuild(updated);
   return { ok: true, guild: updated };

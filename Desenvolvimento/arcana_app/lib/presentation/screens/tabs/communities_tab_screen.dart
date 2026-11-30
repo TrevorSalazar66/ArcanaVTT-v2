@@ -214,23 +214,11 @@ class _CommunitiesTabScreenState extends State<CommunitiesTabScreen> {
                     style: TextStyle(fontSize: 12.5, color: p.textSecondary),
                   ),
                   const SizedBox(height: 10),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: LinearProgressIndicator(
-                      value: g.boostGoal > 0
-                          ? (g.boostPoints / g.boostGoal).clamp(0.0, 1.0)
-                          : 0.0,
-                      minHeight: 7,
-                      backgroundColor: p.surfaceElevated,
-                      valueColor: AlwaysStoppedAnimation<Color>(p.goldPrimary),
-                    ),
-                  ),
-                  const SizedBox(height: 6),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Text(
-                        'Boost ${g.boostPoints}/${g.boostGoal} XP · Clas ${g.clans.length}/${g.maxClans}',
+                        'Hub Gratuito · Clas ${g.clans.length}/${g.maxClans} · Membros ${g.memberCount}/${g.maxMembers}',
                         style: TextStyle(fontSize: 11, color: p.textSecondary),
                       ),
                       Text(
@@ -239,19 +227,6 @@ class _CommunitiesTabScreenState extends State<CommunitiesTabScreen> {
                           fontSize: 11.5,
                           fontWeight: FontWeight.w700,
                           color: p.goldPrimary,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SecondaryHeraldicButton(
-                          label: 'Impulsionar (+200)',
-                          svgIcon: ArcanaSvgIcons.flame,
-                          expand: true,
-                          onPressed: () => ctrl.contributeGuildBoost(g.id, 200),
                         ),
                       ),
                     ],

@@ -5,7 +5,20 @@ import { verifyJwt } from '../utils/crypto_jwt';
 import { AppError } from './error_handler';
 
 export function resolveJwtSecret(env?: Env): string {
-  return env?.JWT_SECRET ?? 'arcana-vtt-dev-fallback-secret-alterar-em-producao';
+  const configured = env?.JWT_SECRET?.trim();
+  if (env?.ENVIRONMENT === 'production') {
+    if (!configured || configured.length < 32) {
+      throw new AppError(
+        500,
+        'SERVER_MISCONFIGURED',
+        'Segredo JWT nao configurado adequadamente em producao.',
+      );
+    }
+    return configured;
+  }
+  return configured && configured.length > 0
+    ? configured
+    : 'arcana-vtt-dev-fallback-secret-alterar-em-producao';
 }
 
 /**
@@ -29,8 +42,15 @@ export function createAuthMiddleware(getRepo: (env?: Env) => IArcanaRepository) 
 
     const repo = getRepo(c.env);
     const session = await repo.findSessionByJti(payload.jti);
-    if (!session || session.revoked === 1) {
-      throw new AppError(401, 'SESSION_REVOKED', 'Sessao revogada. Autentique-se novamente via Google OAuth.');
+    const expiresAtMs = session ? Date.parse(session.expires_at) : 0;
+    if (
+      !session ||
+      session.revoked === 1 ||
+      session.user_id !== payload.sub ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= Date.now()
+    ) {
+      throw new AppError(401, 'SESSION_REVOKED', 'Sessao revogada ou expirada. Autentique-se novamente via Google OAuth.');
     }
 
     const user = await repo.findUserById(payload.sub);

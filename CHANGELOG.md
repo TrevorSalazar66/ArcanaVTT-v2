@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo seguindo o padrão Keep a Changelog e Versionamento Semântico (SemVer).
 
+## [0.2.1-hardened] — Auditoria Integral de Segurança, Correções de Regras & Versão 100% Gratuita
+
+### Corrigido & Endurecido
+- **Backend Cloudflare Workers + D1 (`Desenvolvimento/arcana_backend`):**
+  - **Autenticação, JWT & Sessões:** Obrigação de `JWT_SECRET` forte (>= 32 chars) e D1 vinculado em produção (`503`); validação estrita de `alg === 'HS256'`, `session.user_id === payload.sub` e expiração de sessão; remoção de `email` das claims do JWT; checagem de `email_verified`, `exp` e calendário UTC real no Google OAuth; remoção do fallback `'2000-01-01'` que burlava a trava LGPD `>= 16 anos`; `lockout_trigger` agora exige Bearer JWT autenticado, revoga dispositivos confiáveis e aplica código com TTL de 15 minutos e máximo de 5 tentativas (`v2`).
+  - **Sigilo, RBAC & Anti-IDOR:** `campaigns.list` e `campaigns.lookup_code` sanitizam payloads para não-líderes (ocultando `discord_webhook_url`, `flags`, `segredo_gm`, `roteiro` e pinos ocultos) e isolam mesas privadas; arquivamento automático por inatividade (75 dias); `campaigns.quick_join` passa a criar candidatura `'pending'` sem ocupar vaga automaticamente; whitelisting + validação HTTPS em `state_patch` e mapas; proteção anti-IDOR em `scenes.upsert`/`delete`, citações/exclusão/limpeza de chat e `compendium.upsert`; **Rebaixamento Local** aplicado em canais `cmp:*` e eleição P2P; RoleGate no servidor em `compendium.query` removendo itens `is_all_hidden` e blocos ocultos para jogadores; bloqueio de spoofing de persona `narrador`/`npc` por jogadores comuns; aprovação única de Cartões de Ação restaurando PV/Anima; voto único por usuário (`forum_votes` via migration `0004_security_and_limits_hardening.sql`); votação colegiada de 3 Admins exigindo concordância na mesma decisão; CORS e rate limiting endurecidos.
+  - **Exclusão de Funções Pagas:** `admin.generate_creation_key` e `guilds.boost` desativados com `403 PAID_FEATURE_DISABLED`; criação de sistemas liberada gratuitamente para Mestres (limite de 15 próprios) e Admins/Superadmins.
+  - Verificado com `npm run typecheck` (0 erros) e `npm test` (Vitest: 3 arquivos, `13/13` testes passando).
+- **Aplicativo Mobile Android (`Desenvolvimento/arcana_app`):**
+  - Adicionada permissão `android.permission.INTERNET` e corrigido `android:label="ArcanaVTT"` em `AndroidManifest.xml`.
+  - Corrigida armadilha de estado pós-login para usuários recorrentes (`loginViewState`), corrigido `logout` (`scope: 'current'`), adicionado `includeAuth: true` em `lockout_trigger`, sanitizadas mensagens de erro (sem expor `baseUrl` ou exceções), corrigidos mapeamentos de `@username` sem duplo `@@`, `ban_reason` real, carga de histórico de canal (`fetchChannelMessages`) e remoção de fallbacks locais falsos em falhas online.
+  - Aplicada exclusão das UIs pagas (`KEY-ARC-*` paywall na Forja/Admin e `Guild Boost`), adicionadas preferências faltantes (`showcasePrivacy`, `allowPrivateCampaignDiscovery`, `keepScreenAwake`, `muteDiceAudio`, escala `0.8x–1.5x` sincronizada), expandida a ficha corporal para 12 slots anatômicos, corrigido overflow do Cofre de 50 slots com `Wrap` + Pista 3 segura e embaralhado o tabuleiro de Mahjong com gatilho de vitória.
+  - Verificado por auditoria estática Python completa (36 arquivos Dart, 55 wire actions alinhadas ao backend, 100% dos assets SVG e zero referências a funções pagas).
+
 ## [0.2.0-universal] — Correção Integral Fase 1 + Fase 2 + Motor Universal Agnóstico
 
 ### Alterado & Adicionado

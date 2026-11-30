@@ -1,5 +1,6 @@
 import type { z } from 'zod';
 import type { IArcanaRepository } from '../../data/interfaces';
+import { assertRole } from '../../middlewares/auth_middleware';
 import { AppError } from '../../middlewares/error_handler';
 import type {
   compendiumQuerySchema,
@@ -9,6 +10,7 @@ import type {
 } from '../../schemas/sync_schemas';
 import type { AuthenticatedUser, CompendiumCategory } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
+import { sanitizeText } from '../../utils/sanitize';
 import { mergeCompendiumDelta, parseDiceRange } from './universal_rpg_engine';
 
 const ALL_UNIVERSAL_CATEGORIES: CompendiumCategory[] = [
@@ -58,25 +60,20 @@ export async function createSystemUseCase(
   input: z.infer<typeof systemsCreateSchema>,
   repo: IArcanaRepository,
 ) {
+  // Criação de sistemas é gratuita no ArcanaVTT (funções pagas/keys desativadas),
+  // restrita a Mestres, Admins e Superadmins.
+  assertRole(authUser.role, ['mestre', 'admin', 'superadmin']);
   const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
-  const keyCode = input.creation_key?.trim().toUpperCase();
 
   if (!isPlatformAdmin) {
-    if (!keyCode) {
+    const ownedCount = await repo.countSystemsByAuthor(authUser.userId);
+    if (ownedCount >= 15) {
       throw new AppError(
-        403,
-        'CREATION_KEY_REQUIRED',
-        'Forjar um novo sistema requer uma Key de Criacao emitida pelo Admin/Superadmin.',
+        409,
+        'SYSTEM_LIMIT_REACHED',
+        'Limite de 15 sistemas proprios atingido para esta conta.',
       );
     }
-    const key = await repo.findSystemKey(keyCode);
-    if (!key || key.is_used === 1) {
-      throw new AppError(403, 'INVALID_CREATION_KEY', 'Key de Criacao invalida ou ja utilizada.');
-    }
-    if (key.assigned_to_user_id && key.assigned_to_user_id !== authUser.userId) {
-      throw new AppError(403, 'CREATION_KEY_MISMATCH', 'Esta Key esta vinculada a outro usuario.');
-    }
-    await repo.markSystemKeyUsed(key.code, authUser.userId);
   }
 
   const nowIso = new Date().toISOString();
@@ -84,13 +81,13 @@ export async function createSystemUseCase(
   const system = {
     id: generateId('sys'),
     author_id: authUser.userId,
-    name: input.name,
-    version: input.version,
+    name: sanitizeText(input.name, 80),
+    version: sanitizeText(input.version, 20),
     category_type: isOfficialFlag ? ('oficiais' as const) : ('proprios' as const),
-    dice_engine: input.dice_engine,
-    description: input.description,
+    dice_engine: sanitizeText(input.dice_engine, 32),
+    description: sanitizeText(input.description, 500),
     rules_json: JSON.stringify({
-      attributes: input.attributes,
+      attributes: input.attributes.map((a) => sanitizeText(a, 30)),
       ...(input.rules_config ?? {}),
     }),
     downloads_count: 1,
@@ -103,13 +100,78 @@ export async function createSystemUseCase(
 }
 
 /**
- * Consulta compêndio do sistema aplicando a regra oficial de Ocultação Automática de Categorias Vazias.
+ * Consulta compêndio do sistema aplicando RoleGate (zero vazamento de itens/blocos ocultos)
+ * e Ocultação Automática de Categorias Vazias.
  */
 export async function queryCompendiumUseCase(
+  authUser: AuthenticatedUser,
   input: z.infer<typeof compendiumQuerySchema>,
   repo: IArcanaRepository,
 ) {
-  const allItems = await repo.listCompendiumBySystem(input.system_id);
+  const [allItems, allSystems, memberships] = await Promise.all([
+    repo.listCompendiumBySystem(input.system_id),
+    repo.listSystems(),
+    repo.listCampaignMembershipsByUser(authUser.userId),
+  ]);
+
+  const systemRecord = allSystems.find((s) => s.id === input.system_id);
+  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  const isSystemAuthor = systemRecord?.author_id === authUser.userId;
+  const masterCampaignIds = new Set(
+    memberships
+      .filter(
+        (m) =>
+          m.status === 'active' &&
+          (m.table_role === 'mestre' || m.table_role === 'assistente_mestre'),
+      )
+      .map((m) => m.campaign_id),
+  );
+  const requestedCampaignPrivilege = Boolean(
+    input.campaign_id && masterCampaignIds.has(input.campaign_id),
+  );
+
+  const visibleItems = allItems
+    .map((item) => {
+      let props: Record<string, unknown> = {};
+      try {
+        props = JSON.parse(item.properties_json) as Record<string, unknown>;
+      } catch {
+        props = {};
+      }
+      const isAuthor = props.author_id === authUser.userId;
+      const isCampaignMaster = Boolean(
+        item.campaign_id && masterCampaignIds.has(item.campaign_id),
+      );
+      const canSeeHidden =
+        isPlatformAdmin ||
+        isSystemAuthor ||
+        isAuthor ||
+        isCampaignMaster ||
+        requestedCampaignPrivilege;
+
+      if (props.is_all_hidden === true && !canSeeHidden) {
+        return null;
+      }
+
+      if (!canSeeHidden && props.blocks && typeof props.blocks === 'object') {
+        const safeBlocks: Record<string, unknown> = {};
+        for (const [k, rawB] of Object.entries(props.blocks as Record<string, unknown>)) {
+          const b = (rawB ?? {}) as Record<string, unknown>;
+          if (b.is_visible === false || b.gm_only === true || b.role_gate === 'mestre') {
+            continue;
+          }
+          safeBlocks[k] = b;
+        }
+        return {
+          ...item,
+          properties_json: JSON.stringify({ ...props, blocks: safeBlocks }),
+        };
+      }
+
+      return item;
+    })
+    .filter((i): i is NonNullable<typeof i> => i !== null);
+
   const counts: Record<CompendiumCategory, number> = {
     itens: 0,
     equipamentos: 0,
@@ -118,14 +180,14 @@ export async function queryCompendiumUseCase(
     pistas: 0,
   };
 
-  for (const item of allItems) {
+  for (const item of visibleItems) {
     counts[item.category] += 1;
   }
 
   const visibleCategories = ALL_UNIVERSAL_CATEGORIES.filter((cat) => counts[cat] > 0);
 
   const query = input.search?.trim().toLowerCase() ?? '';
-  const filteredItems = allItems.filter((item) => {
+  const filteredItems = visibleItems.filter((item) => {
     if (input.category && item.category !== input.category) return false;
     if (query) {
       const hay = `${item.name} ${item.description}`.toLowerCase();
@@ -144,15 +206,64 @@ export async function queryCompendiumUseCase(
 }
 
 /**
- * Cria ou edita item do Compêndio com Herança Delta, Blocos RoleGate, Parser {min, max} e limite de 100/categoria.
+ * Cria ou edita item do Compêndio com validação RBAC, Herança Delta, Blocos RoleGate, Parser {min, max} e limite de 100/categoria.
  */
 export async function upsertCompendiumItemUseCase(
   authUser: AuthenticatedUser,
   input: z.infer<typeof compendiumUpsertSchema>,
   repo: IArcanaRepository,
 ) {
+  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  if (input.campaign_id) {
+    const campaign = await repo.findCampaignById(input.campaign_id);
+    if (!campaign) {
+      throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha vinculada nao encontrada.');
+    }
+    const member = await repo.findCampaignMember(campaign.id, authUser.userId);
+    const canManageCampaignHomebrew =
+      campaign.owner_id === authUser.userId ||
+      (member?.status === 'active' && member.table_role === 'assistente_mestre') ||
+      isPlatformAdmin;
+    if (!canManageCampaignHomebrew) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_TABLE_MASTER',
+        'Apenas o Mestre ou Assistente desta campanha pode editar homebrews vinculados a mesa.',
+      );
+    }
+  } else {
+    assertRole(authUser.role, ['mestre', 'admin', 'superadmin']);
+  }
+
   const existingForSystem = await repo.listCompendiumBySystem(input.system_id);
-  const isUpdate = Boolean(input.id && existingForSystem.some((i) => i.id === input.id));
+  const existingItem = input.id
+    ? existingForSystem.find((i) => i.id === input.id) ??
+      (await repo.findCompendiumItemById(input.id))
+    : undefined;
+  if (existingItem) {
+    if (existingItem.system_id !== input.system_id) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_CROSS_SYSTEM',
+        'Nao e permitido mover homebrew entre sistemas diferentes.',
+      );
+    }
+    let prevProps: Record<string, unknown> = {};
+    try {
+      prevProps = JSON.parse(existingItem.properties_json) as Record<string, unknown>;
+    } catch {
+      prevProps = {};
+    }
+    if (prevProps.author_id && prevProps.author_id !== authUser.userId && !isPlatformAdmin) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_HOMEBREW_OWNER',
+        'Apenas o autor original ou Administrador pode editar este item do Compendio.',
+      );
+    }
+  }
+
+  const isUpdate = Boolean(existingItem);
   const categoryCount = existingForSystem.filter((i) => i.category === input.category).length;
   if (!isUpdate && categoryCount >= 100) {
     throw new AppError(
@@ -187,8 +298,8 @@ export async function upsertCompendiumItemUseCase(
     author_id: authUser.userId,
     parent_id: input.parent_id ?? null,
     is_all_hidden: input.is_all_hidden,
-    base_asset_id: input.base_asset_id,
-    equip_slot: input.equip_slot ?? null,
+    base_asset_id: sanitizeText(input.base_asset_id, 60),
+    equip_slot: input.equip_slot ? sanitizeText(input.equip_slot, 40) : null,
     blocks: enrichedBlocks,
     delta_changes: input.delta_changes ?? null,
   };
@@ -202,12 +313,12 @@ export async function upsertCompendiumItemUseCase(
     system_id: input.system_id,
     campaign_id: input.campaign_id ?? null,
     category: input.category,
-    name: input.name.trim(),
-    rarity: input.rarity,
+    name: sanitizeText(input.name, 80),
+    rarity: sanitizeText(input.rarity, 40),
     slots_weight: input.slots_weight,
-    description: input.description.trim(),
+    description: sanitizeText(input.description, 600),
     properties_json: JSON.stringify(finalProps),
-    created_at: new Date().toISOString(),
+    created_at: existingItem?.created_at ?? new Date().toISOString(),
   };
 
   await repo.upsertCompendiumItem(item);

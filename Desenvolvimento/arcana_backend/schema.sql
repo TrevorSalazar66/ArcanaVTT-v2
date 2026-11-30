@@ -278,6 +278,13 @@ CREATE TABLE IF NOT EXISTS p2p_signals (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS forum_votes (
+  topic_id TEXT NOT NULL REFERENCES forum_topics(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (topic_id, user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_jti ON sessions(token_jti);
 CREATE INDEX IF NOT EXISTS idx_campaigns_code ON campaigns(quick_join_code);
 CREATE INDEX IF NOT EXISTS idx_compendium_system_cat ON compendium_items(system_id, category);
@@ -286,6 +293,7 @@ CREATE INDEX IF NOT EXISTS idx_reports_status ON universal_reports(status, creat
 CREATE INDEX IF NOT EXISTS idx_p2p_campaign ON p2p_signals(campaign_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_scenes_campaign ON campaign_scenes(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_forum_comments_topic ON forum_comments(topic_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_campaign ON characters(campaign_id, user_id);
 
 -- Conta técnica interna e Âncora Agnóstica (Zero sistemas de RPG visíveis inicialmente)
 INSERT OR IGNORE INTO users (id, google_sub, email, birth_date, role, account_status, created_at, updated_at)

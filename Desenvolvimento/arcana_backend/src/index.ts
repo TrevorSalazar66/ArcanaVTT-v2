@@ -97,19 +97,22 @@ export function createApp(customRepo?: IArcanaRepository) {
   const resolveRepo = (env?: Env): IArcanaRepository => {
     if (customRepo) return customRepo;
     if (env?.DB) return new CloudflareD1Repository(env.DB);
+    if (env?.ENVIRONMENT === 'production') {
+      throw new AppError(503, 'DATABASE_UNAVAILABLE', 'Servico D1 indisponivel em producao.');
+    }
     return fallbackInMemoryRepo;
   };
 
   app.onError((err, c) => handleGlobalError(err, c));
   app.use('*', securityHeadersMiddleware);
-  app.use('/api/*', createRateLimiter(120, 60_000));
+  app.use('/api/*', createRateLimiter(120, 60_000, 'api'));
+  app.use('/api/auth', createRateLimiter(20, 60_000, 'auth'));
 
   app.get('/api/health', (c) => {
     return c.json({
       ok: true,
       service: 'arcana-vtt-backend',
       version: '0.2.0-universal',
-      d1_bound: Boolean(c.env?.DB),
       timestamp_utc: new Date().toISOString(),
     });
   });
@@ -129,8 +132,37 @@ export function createApp(customRepo?: IArcanaRepository) {
         return c.json(result, 200);
       }
       case 'lockout_trigger': {
+        const authHeader = c.req.header('Authorization') ?? '';
+        if (!authHeader.startsWith('Bearer ')) {
+          throw new AppError(
+            401,
+            'UNAUTHORIZED',
+            'Token Bearer obrigatorio para acionar Lockout Total.',
+          );
+        }
+        const payload = await verifyJwt(
+          authHeader.slice(7).trim(),
+          resolveJwtSecret(c.env),
+        );
+        if (!payload) {
+          throw new AppError(401, 'INVALID_TOKEN', 'Token invalido ou expirado.');
+        }
+        const session = await repo.findSessionByJti(payload.jti);
+        if (!session || session.revoked === 1 || session.user_id !== payload.sub) {
+          throw new AppError(401, 'SESSION_REVOKED', 'Sessao revogada.');
+        }
+        const caller = await repo.findUserById(payload.sub);
+        const isAdmin = caller?.role === 'admin' || caller?.role === 'superadmin';
+        const targetUserId = parsed.user_id?.trim() || payload.sub;
+        if (targetUserId !== payload.sub && !isAdmin) {
+          throw new AppError(
+            403,
+            'FORBIDDEN_LOCKOUT_TARGET',
+            'Voce so pode ativar o Lockout Total na sua propria conta.',
+          );
+        }
         const result = await triggerAccountLockout(
-          parsed.user_id,
+          targetUserId,
           parsed.reason,
           repo,
           c.env,
@@ -240,7 +272,7 @@ export function createApp(customRepo?: IArcanaRepository) {
       case 'systems.toggle_favorite':
         return c.json(await toggleFavoriteSystemUseCase(authUser.userId, parsed.system_id, repo));
       case 'compendium.query':
-        return c.json(await queryCompendiumUseCase(parsed, repo));
+        return c.json(await queryCompendiumUseCase(authUser, parsed, repo));
       case 'compendium.upsert':
         return c.json(await upsertCompendiumItemUseCase(authUser, parsed, repo), 201);
       case 'communities.overview':
@@ -250,7 +282,7 @@ export function createApp(customRepo?: IArcanaRepository) {
       case 'forum.create_topic':
         return c.json(await createForumTopicUseCase(authUser, parsed, repo), 201);
       case 'forum.upvote':
-        return c.json(await upvoteForumTopicUseCase(parsed.topic_id, parsed.delta, repo));
+        return c.json(await upvoteForumTopicUseCase(authUser.userId, parsed.topic_id, repo));
       case 'forum.get_topic':
         return c.json(await getForumTopicDetailUseCase(parsed.topic_id, repo));
       case 'forum.comment':

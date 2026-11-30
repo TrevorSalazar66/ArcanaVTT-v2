@@ -1,47 +1,36 @@
-# ArcanaVTT — Especificação Técnica de Funções & Contratos (Fase 1)
+# ArcanaVTT — Especificação Técnica de Funções & Contratos (Versão Universal Hardened)
 
 ## 1. Endpoints do Backend Cloudflare Worker (`arcana_backend`)
 
 ### 1.1. `GET /api/health`
-- **Responsabilidade:** Healthcheck público do Worker e verificação de disponibilidade da camada D1.
-- **Saída (`200 OK`):** `{ ok: true, service: "arcana-vtt-backend", version: "0.1.0-fase-1", timestamp_utc: string }`.
+- **Responsabilidade:** Healthcheck público minimalista do Worker sem exposição de topologia interna.
+- **Saída (`200 OK`):** `{ ok: true, service: "arcana-vtt-backend", version: "0.2.0-universal", timestamp_utc: string }`.
 
 ### 1.2. `POST /api/auth`
+- **Proteção:** Rate limiting dedicado por IP (`20 req/min`) além do limite global (`/api/*` `120 req/min`), headers de segurança HSTS/CORS restritivo.
 - **Validação (Zod):** Discriminated union por `action`:
-  - `oauth_google`: `{ action, id_token_or_sub, email, display_name, birth_date, device_fingerprint, trust_device, simulated_role? }`
-    - **Pré-condições:** `birth_date` válido (`YYYY-MM-DD`).
-    - **Regras:** Calcula idade UTC; se `< 16 anos`, retorna `403 AGE_RESTRICTED`. Consulta `device_security` por `device_fingerprint`; se `is_hardware_banned == 1`, retorna `403 HARDWARE_BANNED`. Se usuário existir com `account_status == 'locked'`, retorna `423 ACCOUNT_LOCKED`. Caso válido, emite JWT HMAC-SHA256 com TTL de 30 dias (Trusted) ou 1 dia e registra sessão no D1.
-  - `lockout_trigger`: `{ action, user_id, reason }` — Revoga todas as sessões ativas no D1, define `account_status = 'locked'`, gera código de desbloqueio de 6 dígitos (hash SHA-256 salvo no banco) e prepara disparo Resend/Brevo.
-  - `lockout_verify`: `{ action, email, recovery_code, device_fingerprint }` — Valida hash SHA-256 do código; se válido, restaura `account_status = 'active'` e revoga dispositivos não confiáveis.
-  - `logout`: `{ action, scope: 'current' | 'global' }` — Revoga `token_jti` atual ou todas as sessões do usuário no D1.
+  - `oauth_google`: `{ action, id_token?, google_sub, email, display_name, birth_date?, device_fingerprint, trust_device }`
+    - **Regras:** Em produção exige `id_token` Google validado no `tokeninfo` (`email_verified === true`, `exp`, `aud` vs `GOOGLE_CLIENT_ID`). Calcula idade UTC estrita (`>= 16 anos` LGPD); sem `birth_date` na criação força preenchimento no `profile.setup`. Verifica `device_security.is_hardware_banned`, `account_status` e `suspended_until`. Emite JWT HMAC-SHA256 sem e-mail em claims (`sub`, `role`, `jti`, `dfp`), com TTL progressivo (`15d` para <90d, `30d` para >=90d; `1d` se não confiável).
+  - `lockout_trigger`: **Autenticado via Bearer JWT.** Permite ao usuário bloquear sua própria conta (ou Admin/Superadmin moderar alvo), revogando todas as sessões e dispositivos confiáveis e gerando código de 6 dígitos com TTL de 15 minutos e limite de 5 tentativas.
+  - `lockout_verify`: `{ action, email, recovery_code, device_fingerprint }` — Valida hash SHA-256, expiração e contagem de tentativas antes de restaurar `account_status = 'active'`.
+  - `logout`: `{ action, scope: 'current' | 'global' }` — Revoga a sessão atual ou todas as sessões do usuário.
 
 ### 1.3. `POST /api/sync` (Autenticado via Bearer JWT)
-- **Middleware Zero-Trust:** Valida JWT, confirma que sessão não está revogada (`revoked = 0`) e conta está `'active'`.
+- **Middleware Zero-Trust:** Valida algoritmo `HS256` e assinatura do JWT, exige `JWT_SECRET` >= 32 chars e D1 obrigatório em produção (`503`), valida `session.user_id === payload.sub`, `session.expires_at > now`, `revoked = 0`, status ativo, Hardware Ban e barreira `PROFILE_INCOMPLETE`.
 - **Ações Suportadas (`action`):**
-  1. `profile.setup`: Atualiza `@username` único (regex `^[a-z0-9_]{3,24}$`), `display_name`, `bio`, `theme_preference`, `font_scale`.
-  2. `campaigns.list`: Retorna campanhas segregadas pelo contexto (`jogando`, `auxiliar`, `mestre`, `explorar`) + filtros de busca.
-  3. `campaigns.quick_join`: Recebe `code` alfanumérico de 6 caracteres (normalizado sem hífen, ex.: `ARC774`) e vincula jogador como membro ativo se houver vaga disponível.
-  4. `campaigns.create`: **RBAC estrito (`mestre`, `admin`, `superadmin`)**. Cria campanha com código Quick Join único e registra dono como `mestre`.
-  5. `campaigns.apply`: Registra candidatura de jogador com ficha escolhida e mensagem ao mestre.
-  6. `systems.list`: Lista os 4 segmentos (`oficiais`, `proprios`, `meus`, `comunidade`) e dados completos do `AlphaD6 Core v2.4`.
-  7. `systems.create`: Forja sistema próprio armazenando regras em JSON Delta.
-  8. `compendium.query`: Retorna itens filtrados e lista de **categorias não vazias** (regra de ocultação automática dentre `itens`, `equipamentos`, `seres`, `poderes`, `pistas`).
-  9. `communities.overview`: Retorna anúncios, guildas (Shared World + Guild Boost), tópicos do fórum e canais de chat.
-  10. `forum.create_topic` & `forum.upvote`: Cria tópicos e contabiliza votos.
-  11. `chat.send_message`: Envia mensagem de texto com suporte a `reply_to_id` e objeto opcional `roll_3d6: { label, dice: [d1, d2, d3], successes }` validado no servidor.
-  12. `social.overview`, `social.add_friend`, `notifications.list`, `notifications.mark_read`: Gerencia rede de amizades e avisos.
-  13. `report.submit`: Recebe denúncia universal e anexa **Autotags Automáticas** (`#origem`, `#sessao`, `#timestamp_utc`, `#reporter_role`).
-  14. `admin.overview` & `admin.moderate`: **RBAC estrito (`admin`, `superadmin`)**. Permite banimento de hardware (`device_security.is_hardware_banned = 1`) e resolução de denúncias.
-  15. `sync.presence` & `sync.signal`: Coordena presença e **Eleição Dinâmica de Líder P2P** (peso por cargo + latência/bateria) e encaminha sinais WebRTC.
+  1. `profile.setup`: Atualiza `@username`, `display_name`, `bio`, `contacts`, `theme_preference`, `font_scale` (`0.8..1.5`) e privacidade (`dm_privacy`, `showcase_privacy`, `allow_private_campaign_discovery`), exigindo validação LGPD `>= 16 anos`.
+  2. `campaigns.*`: Listagem com isolamento de mesas privadas, sanitização estrita para não-líderes (oculta `discord_webhook_url`, `flags`, `segredo_gm`, `roteiro` e pinos ocultos do GM), arquivamento automático por inatividade (75 dias), **Quick Join (`campaigns.quick_join`) como candidatura pendente**, gestão de elenco, banimento por Mestre e edição autoritativa whitelisted de configurações.
+  3. `scenes.*`: Oficina com até 18 cenas por campanha, proteção anti-IDOR entre campanhas e motor de gatilhos No-Code (`[QUANDO]->[SE]->[ENTÃO]`) com validação de coordenadas, limites de cura/dano (`0..100`) e transferência intra-campanha.
+  4. `systems.*` & `compendium.*`: **Forja gratuita para `mestre`, `admin` e `superadmin`** (até 15 sistemas próprios por Mestre), herança Delta, `parseDiceRange` `{min, max}`, limite de 100 itens por categoria e **RoleGate estrito em `compendium.query`** (oculta itens `is_all_hidden` e blocos `is_visible: false`/`role_gate: mestre` para jogadores).
+  5. `communities.*`, `forum.*`, `chat.*`: Isolamento de canais `cmp:*` por campanha e **Rebaixamento Local** para `/gmroll`, sigilo estrito de sussurros (`/w`), bloqueio de persona `narrador`/`npc` para jogadores comuns, aprovação única de Cartões de Ação com restauração real de PV/Anima, proteção anti-IDOR em citações/exclusão/limpeza, voto único por usuário (`forum_votes`) e **Guildas gratuitas Nível 1** (funções pagas `guilds.boost` e `admin.generate_creation_key` desativadas com `403 PAID_FEATURE_DISABLED`).
+  6. `social.*` & `dm.*`: Perfil Discord sem vazamento de e-mail, enforcement de `showcase_privacy` e `dm_privacy` (`everyone`/`friends`/`table_only`), fluxo bidirecional seguro de amizades pendentes, bloqueio em DMs e fichas limitadas a 1 por jogador por campanha (`idx_characters_user_campaign`).
+  7. `report.submit` & `admin.*`: Denúncia universal sanitizada com autotags, governança Zero-Trust protegendo `superadmin`, votação colegiada de 3 Admins concordando na mesma decisão grave (`warning`, `unpublish`, `suspend_*`, `hardware_ban`) e auditoria exclusiva do Superadmin.
+  8. `sync.presence` & `sync.signal`: Eleição Dinâmica de Líder P2P usando `table_role` local da campanha, TTL de 45s e entrega de `pending_signals`.
 
 ---
 
 ## 2. Casos de Uso & Módulos do App Flutter (`arcana_app`)
 
-1. **`Roll3d6UseCase` (`lib/domain/usecases/roll_3d6_usecase.dart`):** Executa rolagem justa client-side de 3 dados d6 (`Random.secure()`), conta sucessos (`valor >= 5`), classifica Resultado (`Falha Crítica` se soma 3, `Sucesso Crítico` se todos 6, `Sucesso` se >= 1 acerto, senão `Falha`) e devolve objeto pronto para bolha de chat ou ficha.
-2. **`FilterCompendiumCategoriesUseCase`:** Agrupa os itens de `CompendiumItem` nas 5 categorias universais (`itens`, `equipamentos`, `seres`, `poderes`, `pistas`) e **remove qualquer categoria cuja contagem seja zero**, garantindo UI limpa em sistemas minimalistas ou específicos.
-3. **`BuildUniversalReportUseCase`:** Recebe tipo de origem (`chat`, `campanha`, `usuario`, `sistema`, `forum`), ID do alvo e descrição, anexando automaticamente as autotags de rastreabilidade sem exposição de dados sensíveis do denunciante.
-4. **`RbacGuard` (`lib/core/security/rbac_guard.dart`):** Proíbe renderização na árvore de widgets (`Widget Tree Pruning`) de botões de *Painel Admin* para não-admins e *Forjar Campanha* para jogadores comuns.
-5. **`ArcanaTheme` (`lib/core/theme/arcana_theme.dart`):** Gera dinamicamente `ThemeData` para os 3 temas oficiais aplicando `fontScale` (`0.8` a `1.5`) sobre toda a hierarquia tipográfica.
-6. **`AppController` (`lib/controllers/app_controller.dart`):** Controla o fluxo de sessão, troca reativa de aba, envio de mensagens no chat híbrido WhatsApp+Discord, rolagem 3d6 ao vivo, criação de campanhas no wizard de 4 etapas, troca de tema em tempo real e simulação segura dos estados de erro/lockout no login.
-
+1. **`LocalStorageDatasource` & `CloudflareEdgeClient`:** Comunicação HTTPS com `Authorization` opcional no `/api/auth`, timeout de 8s, zero exposição de `baseUrl` ou exceções brutas, limpeza completa de sessão e persistência de tema, `fontScale` (`0.8..1.5`) e privacidade.
+2. **`AppController`:** Corrige retorno de usuários já onboarded (`OAuthSecurityState.padrao`), envia `scope: 'current'` no logout, autentica `lockout_trigger` com JWT, remove fallbacks falsos em falhas online, carrega histórico de chat (`fetchChannelMessages`), mapeia `owner_username`/`leader_username`/`ban_reason`, remove fluxos pagos e sincroniza privacidade.
+3. **UI & Modais (`presentation/`):** Manifesto Android com permissão `INTERNET` e rótulo `ArcanaVTT`; Forja gratuita de Sistemas sem `KEY-ARC`; Guildas sem cobrança de Boost; Painel Geral com 100% das opções de privacidade/acessibilidade; Cofre (`Wrap` até 50 slots e Pista 3 sem vazar a resposta); Mahjong embaralhado com gatilho de vitória; Ficha corporal com 12 slots anatômicos e clamping de PV/Anima; e suíte Zero Emojis (SVG-First).

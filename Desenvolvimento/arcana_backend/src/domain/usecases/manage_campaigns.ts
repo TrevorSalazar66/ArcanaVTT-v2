@@ -1,5 +1,5 @@
 import type { z } from 'zod';
-import type { IArcanaRepository } from '../../data/interfaces';
+import type { CampaignMemberRecord, CampaignRecord, IArcanaRepository } from '../../data/interfaces';
 import { assertRole } from '../../middlewares/auth_middleware';
 import { AppError } from '../../middlewares/error_handler';
 import type {
@@ -13,8 +13,11 @@ import type {
   scenesTriggerSchema,
   scenesUpsertSchema,
 } from '../../schemas/sync_schemas';
-import type { AuthenticatedUser } from '../../types/env';
+import type { AuthenticatedUser, UserRole } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
+import { sanitizeText, sanitizeUrl } from '../../utils/sanitize';
+
+const INACTIVITY_ARCHIVE_MS = 75 * 24 * 60 * 60 * 1000;
 
 function generateQuickJoinCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -35,39 +38,139 @@ function parseJsonSafe(raw: string | undefined | null): Record<string, unknown> 
   }
 }
 
+/**
+ * Remove segredos do Mestre (webhook Discord, flags internas, anotações GM e pinos ocultos)
+ * antes de retornar o payload de campanha a jogadores ou visitantes.
+ */
+function sanitizeCampaignForViewer(
+  cmp: CampaignRecord,
+  viewerId: string,
+  viewerRole: UserRole,
+  membership?: CampaignMemberRecord | null,
+  allowQuickJoinCode = false,
+): CampaignRecord {
+  const isOwner = cmp.owner_id === viewerId;
+  const isPlatformAdmin = viewerRole === 'admin' || viewerRole === 'superadmin';
+  const isActiveAssistant =
+    membership?.status === 'active' && membership.table_role === 'assistente_mestre';
+  const isActiveMember = isOwner || membership?.status === 'active';
+  const isLeader = isOwner || isActiveAssistant || isPlatformAdmin;
+
+  const state = parseJsonSafe(cmp.state_json);
+  const safeState: Record<string, unknown> = { ...state };
+
+  if (!isLeader) {
+    delete safeState.discord_webhook_url;
+    delete safeState.flags;
+
+    if (Array.isArray(safeState.diary_entries)) {
+      safeState.diary_entries = (safeState.diary_entries as Array<Record<string, unknown>>).filter(
+        (entry) => {
+          const scope = String(entry.scope ?? 'cronica');
+          if (scope === 'pessoal') {
+            return entry.author_id === viewerId;
+          }
+          if (scope === 'cronica') {
+            return entry.visible_to_players !== false;
+          }
+          return false;
+        },
+      );
+    }
+
+    if (Array.isArray(safeState.world_maps)) {
+      safeState.world_maps = (safeState.world_maps as Array<Record<string, unknown>>).map((m) => {
+        if (!Array.isArray(m.pins)) return m;
+        const safePins = (m.pins as Array<Record<string, unknown>>)
+          .filter((pin) => pin.visible_to_players !== false)
+          .map((pin) => {
+            const copy = { ...pin };
+            delete copy.gm_notes;
+            return copy;
+          });
+        return { ...m, pins: safePins };
+      });
+    }
+  }
+
+  if (!isActiveMember && !isPlatformAdmin) {
+    delete safeState.discord_voice_url;
+  }
+
+  return {
+    ...cmp,
+    quick_join_code:
+      isActiveMember || isPlatformAdmin || allowQuickJoinCode ? cmp.quick_join_code : '',
+    state_json: JSON.stringify(safeState),
+  };
+}
+
 export async function listCampaignsUseCase(
   userId: string,
   input: z.infer<typeof campaignsListSchema>,
   repo: IArcanaRepository,
 ) {
-  const [allCampaigns, memberships] = await Promise.all([
+  const [allCampaigns, memberships, requester] = await Promise.all([
     repo.listCampaigns(),
     repo.listCampaignMembershipsByUser(userId),
+    repo.findUserById(userId),
   ]);
 
+  const viewerRole: UserRole = requester?.role ?? 'jogador';
+  const isPlatformAdmin = viewerRole === 'admin' || viewerRole === 'superadmin';
   const membershipMap = new Map(memberships.map((m) => [m.campaign_id, m]));
   const query = input.search?.trim().toLowerCase() ?? '';
+  const nowMs = Date.now();
 
-  const filtered = allCampaigns.filter((cmp) => {
-    const member = membershipMap.get(cmp.id);
-    if (query) {
-      const hay = `${cmp.title} ${cmp.synopsis} ${cmp.quick_join_code} ${cmp.schedule_text} ${cmp.state_json}`.toLowerCase();
-      if (!hay.includes(query)) return false;
+  const normalizedCampaigns: CampaignRecord[] = [];
+  for (const cmp of allCampaigns) {
+    const lastActMs = cmp.last_activity_at ? Date.parse(cmp.last_activity_at) : NaN;
+    if (
+      (cmp.is_inactive_archived ?? 0) === 0 &&
+      Number.isFinite(lastActMs) &&
+      nowMs - lastActMs > INACTIVITY_ARCHIVE_MS
+    ) {
+      await repo.markCampaignInactiveArchived(cmp.id);
+      normalizedCampaigns.push({ ...cmp, is_inactive_archived: 1 });
+    } else {
+      normalizedCampaigns.push(cmp);
     }
+  }
 
-    switch (input.filter) {
-      case 'mestre':
-        return cmp.owner_id === userId || member?.table_role === 'mestre';
-      case 'auxiliar':
-        return member?.table_role === 'assistente_mestre' && member.status === 'active';
-      case 'jogando':
-        return member?.table_role === 'jogador' && member.status === 'active';
-      case 'explorar':
-        return cmp.visibility === 'publica';
-      default:
-        return true;
-    }
-  });
+  const filtered = normalizedCampaigns
+    .filter((cmp) => {
+      const member = membershipMap.get(cmp.id);
+      const isActiveMember = cmp.owner_id === userId || member?.status === 'active';
+      const isPendingMember = member?.status === 'pending';
+      const canSeeInList =
+        cmp.visibility === 'publica' ||
+        isActiveMember ||
+        isPendingMember ||
+        isPlatformAdmin;
+
+      if (!canSeeInList) return false;
+
+      if (query) {
+        const hay = `${cmp.title} ${cmp.synopsis} ${cmp.schedule_text} ${cmp.owner_username ?? ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+
+      switch (input.filter) {
+        case 'mestre':
+          return cmp.owner_id === userId || (member?.status === 'active' && member.table_role === 'mestre');
+        case 'auxiliar':
+          return member?.table_role === 'assistente_mestre' && member.status === 'active';
+        case 'jogando':
+          return member?.table_role === 'jogador' && member.status === 'active';
+        case 'explorar':
+          return cmp.visibility === 'publica' && (cmp.is_inactive_archived ?? 0) === 0;
+        default:
+          return true;
+      }
+    })
+    .map((cmp) =>
+      sanitizeCampaignForViewer(cmp, userId, viewerRole, membershipMap.get(cmp.id)),
+    );
 
   return { ok: true, campaigns: filtered, memberships };
 }
@@ -86,6 +189,13 @@ export async function quickJoinCampaignUseCase(
       `Nenhuma campanha encontrada para o codigo ${normalizedCode}.`,
     );
   }
+  if ((campaign.is_inactive_archived ?? 0) === 1) {
+    throw new AppError(
+      409,
+      'CAMPAIGN_ARCHIVED',
+      'Esta campanha foi arquivada por inatividade (75 dias). Solicite ao Mestre reativa-la.',
+    );
+  }
   if (await repo.isPlayerBannedByGM(campaign.owner_id, userId)) {
     throw new AppError(
       403,
@@ -94,29 +204,55 @@ export async function quickJoinCampaignUseCase(
     );
   }
 
-  const memberships = await repo.listCampaignMembershipsByUser(userId);
-  const alreadyMember = memberships.some(
-    (m) => m.campaign_id === campaign.id && m.status === 'active',
-  );
+  const [existing, requester] = await Promise.all([
+    repo.findCampaignMember(campaign.id, userId),
+    repo.findUserById(userId),
+  ]);
+  const viewerRole: UserRole = requester?.role ?? 'jogador';
 
-  if (!alreadyMember) {
-    if (campaign.occupied_slots >= campaign.max_slots) {
-      throw new AppError(409, 'CAMPAIGN_FULL', 'Esta mesa ja atingiu o limite maximo de vagas.');
-    }
-    await repo.upsertCampaignMember({
-      campaign_id: campaign.id,
-      user_id: userId,
-      table_role: 'jogador',
-      status: 'active',
-      application_pitch: 'Entrada rapida por codigo Quick Join',
-      character_id: null,
-      joined_at: new Date().toISOString(),
-    });
-    await repo.incrementCampaignOccupiedSlots(campaign.id);
+  if (campaign.owner_id === userId || existing?.status === 'active') {
+    return {
+      ok: true,
+      application_status: 'active' as const,
+      campaign: sanitizeCampaignForViewer(campaign, userId, viewerRole, existing, true),
+    };
   }
 
-  const updated = await repo.findCampaignById(campaign.id);
-  return { ok: true, campaign: updated ?? campaign };
+  if (campaign.occupied_slots >= campaign.max_slots) {
+    throw new AppError(409, 'CAMPAIGN_FULL', 'Esta mesa ja atingiu o limite maximo de vagas.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const pendingMembership: CampaignMemberRecord = {
+    campaign_id: campaign.id,
+    user_id: userId,
+    table_role: 'jogador',
+    status: 'pending',
+    application_pitch: 'Candidatura via Codigo Quick Join',
+    character_id: null,
+    joined_at: nowIso,
+  };
+  await repo.upsertCampaignMember(pendingMembership);
+
+  await repo.createNotification({
+    id: generateId('not'),
+    user_id: campaign.owner_id,
+    category: 'mesas',
+    title: 'Candidatura via Quick Join',
+    body: `Um aventureiro usou o codigo rapido para solicitar entrada em "${campaign.title}".`,
+    action_payload_json: JSON.stringify({
+      campaign_id: campaign.id,
+      campaign_code: campaign.quick_join_code,
+    }),
+    is_read: 0,
+    created_at: nowIso,
+  });
+
+  return {
+    ok: true,
+    application_status: 'pending' as const,
+    campaign: sanitizeCampaignForViewer(campaign, userId, viewerRole, pendingMembership, false),
+  };
 }
 
 export async function createCampaignUseCase(
@@ -180,12 +316,12 @@ export async function createCampaignUseCase(
   const campaign = {
     id: campaignId,
     owner_id: authUser.userId,
-    title: input.title,
-    synopsis: input.synopsis,
+    title: sanitizeText(input.title, 80),
+    synopsis: sanitizeText(input.synopsis, 500),
     system_id: safeSystemId,
     quick_join_code: code,
     mode: input.mode,
-    schedule_text: input.schedule_text,
+    schedule_text: sanitizeText(input.schedule_text, 60),
     max_slots: input.max_slots,
     occupied_slots: 1,
     visibility: input.visibility,
@@ -229,12 +365,16 @@ export async function lookupCampaignByCodeUseCase(
       'Acesso bloqueado: voce foi banido pelo Mestre desta campanha.',
     );
   }
-  const member = await repo.findCampaignMember(campaign.id, userId);
+  const [member, requester] = await Promise.all([
+    repo.findCampaignMember(campaign.id, userId),
+    repo.findUserById(userId),
+  ]);
+  const isMember = member?.status === 'active' || campaign.owner_id === userId;
   return {
     ok: true,
-    campaign,
+    campaign: sanitizeCampaignForViewer(campaign, userId, requester?.role ?? 'jogador', member, true),
     membership: member,
-    is_member: member?.status === 'active' || campaign.owner_id === userId,
+    is_member: isMember,
   };
 }
 
@@ -246,6 +386,13 @@ export async function applyToCampaignUseCase(
   const campaign = await repo.findCampaignById(input.campaign_id);
   if (!campaign) {
     throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha nao encontrada.');
+  }
+  if ((campaign.is_inactive_archived ?? 0) === 1) {
+    throw new AppError(
+      409,
+      'CAMPAIGN_ARCHIVED',
+      'Esta mesa esta arquivada por inatividade (75 dias).',
+    );
   }
   if (await repo.isPlayerBannedByGM(campaign.owner_id, userId)) {
     throw new AppError(
@@ -266,7 +413,7 @@ export async function applyToCampaignUseCase(
     user_id: userId,
     table_role: 'jogador',
     status: 'pending',
-    application_pitch: input.pitch.trim(),
+    application_pitch: sanitizeText(input.pitch, 200),
     character_id: null,
     joined_at: nowIso,
   });
@@ -562,35 +709,104 @@ export async function updateCampaignSettingsUseCase(
   if (!campaign) throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha nao encontrada.');
 
   const member = await repo.findCampaignMember(campaign.id, authUser.userId);
-  const canEdit =
+  const isOwnerOrAdmin =
     campaign.owner_id === authUser.userId ||
-    member?.status === 'active' && member.table_role === 'assistente_mestre' ||
     authUser.role === 'admin' ||
     authUser.role === 'superadmin';
-  if (!canEdit) {
+  const isAssistant =
+    member?.status === 'active' && member.table_role === 'assistente_mestre';
+  if (!isOwnerOrAdmin && !isAssistant) {
     throw new AppError(403, 'FORBIDDEN_TABLE_MASTER', 'Permissao restrita ao Mestre da mesa.');
   }
 
-  const prevState = parseJsonSafe(campaign.state_json);
-  const nextState: Record<string, unknown> = {
-    ...prevState,
-    ...(input.state_patch ?? {}),
-  };
+  const ALLOWED_PATCH_KEYS = new Set([
+    'chapter',
+    'icon_name',
+    'banner_preset',
+    'age_rating',
+    'tags',
+    'sessions_count',
+    'notice_board',
+    'auto_approve_actions',
+    'scene_access_mode',
+    'xp_multiplier',
+    'discord_voice_url',
+    'discord_webhook_url',
+    'channels',
+    'world_clock',
+    'factions',
+    'world_maps',
+    'diary_entries',
+    'flags',
+  ]);
+  const OWNER_ONLY_PATCH_KEYS = new Set([
+    'flags',
+    'discord_webhook_url',
+    'auto_approve_actions',
+  ]);
 
-  if (Array.isArray(nextState.world_maps) && nextState.world_maps.length > 25) {
-    throw new AppError(400, 'WORLD_MAPS_LIMIT', 'Limite maximo rigido de 25 mapas globais por campanha.');
+  const prevState = parseJsonSafe(campaign.state_json);
+  const nextState: Record<string, unknown> = { ...prevState };
+
+  if (input.state_patch) {
+    for (const [k, v] of Object.entries(input.state_patch)) {
+      if (!ALLOWED_PATCH_KEYS.has(k)) continue;
+      if (OWNER_ONLY_PATCH_KEYS.has(k) && !isOwnerOrAdmin) {
+        throw new AppError(
+          403,
+          'FORBIDDEN_OWNER_SETTING',
+          `Apenas o Mestre dono da mesa pode alterar a configuracao ${k}.`,
+        );
+      }
+      nextState[k] = v;
+    }
   }
-  if (Array.isArray(nextState.channels) && nextState.channels.length > 3) {
-    nextState.channels = nextState.channels.slice(0, 3);
+
+  if (typeof nextState.xp_multiplier === 'number') {
+    nextState.xp_multiplier = Math.min(5.0, Math.max(0.1, nextState.xp_multiplier));
+  }
+  if (typeof nextState.discord_voice_url === 'string' && nextState.discord_voice_url.trim()) {
+    nextState.discord_voice_url = sanitizeUrl(nextState.discord_voice_url);
+  }
+  if (typeof nextState.discord_webhook_url === 'string' && nextState.discord_webhook_url.trim()) {
+    nextState.discord_webhook_url = sanitizeUrl(nextState.discord_webhook_url);
+  }
+  if (typeof nextState.notice_board === 'string') {
+    nextState.notice_board = sanitizeText(nextState.notice_board, 600);
+  }
+  if (Array.isArray(nextState.world_maps)) {
+    if (nextState.world_maps.length > 25) {
+      throw new AppError(400, 'WORLD_MAPS_LIMIT', 'Limite maximo rigido de 25 mapas globais por campanha.');
+    }
+    nextState.world_maps = (nextState.world_maps as Array<Record<string, unknown>>).map((m) => {
+      const cleanMap = { ...m };
+      if (typeof cleanMap.background_url === 'string' && cleanMap.background_url.trim()) {
+        cleanMap.background_url = sanitizeUrl(cleanMap.background_url);
+      }
+      return cleanMap;
+    });
+  }
+  if (Array.isArray(nextState.channels)) {
+    nextState.channels = (nextState.channels as unknown[])
+      .map((ch) => sanitizeText(String(ch ?? ''), 40))
+      .filter((ch) => ch.length > 0)
+      .slice(0, 3);
+  }
+  if (input.reactivate_75d && !isOwnerOrAdmin) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_OWNER_SETTING',
+      'Apenas o Mestre dono da mesa pode reativar campanha arquivada.',
+    );
   }
 
   const updated = {
     ...campaign,
-    title: input.title ?? campaign.title,
-    synopsis: input.synopsis ?? campaign.synopsis,
+    title: input.title ? sanitizeText(input.title, 80) : campaign.title,
+    synopsis: input.synopsis ? sanitizeText(input.synopsis, 500) : campaign.synopsis,
     visibility: input.visibility ?? campaign.visibility,
     mode: input.mode ?? campaign.mode,
-    schedule_text: input.schedule_text ?? campaign.schedule_text,
+    schedule_text: input.schedule_text ? sanitizeText(input.schedule_text, 60) : campaign.schedule_text,
     state_json: JSON.stringify(nextState),
     is_inactive_archived: input.reactivate_75d ? 0 : (campaign.is_inactive_archived ?? 0),
     last_activity_at: new Date().toISOString(),
@@ -656,8 +872,16 @@ export async function upsertCampaignSceneUseCase(
     throw new AppError(403, 'FORBIDDEN_TABLE_MASTER', 'Apenas o Mestre da campanha pode editar a Oficina de Cenas.');
   }
 
+  const prev = input.id ? await repo.findSceneById(input.id) : null;
+  if (prev && prev.campaign_id !== campaign.id) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_CROSS_CAMPAIGN',
+      'Esta cena pertence a outra campanha e nao pode ser sobrescrita.',
+    );
+  }
   const existing = await repo.listScenesByCampaign(campaign.id);
-  const isUpdate = Boolean(input.id && existing.some((s) => s.id === input.id));
+  const isUpdate = Boolean(prev && prev.campaign_id === campaign.id);
   if (!isUpdate && existing.length >= 18) {
     throw new AppError(
       409,
@@ -667,12 +891,11 @@ export async function upsertCampaignSceneUseCase(
   }
 
   const nowIso = new Date().toISOString();
-  const prev = input.id ? await repo.findSceneById(input.id) : null;
   const scene = {
     id: input.id && input.id.trim().length > 0 ? input.id.trim() : generateId('scn'),
     campaign_id: campaign.id,
-    name: input.name.trim(),
-    description: input.description.trim(),
+    name: sanitizeText(input.name, 80),
+    description: sanitizeText(input.description, 500),
     model_type: input.model_type,
     is_active: input.is_active ? 1 : 0,
     max_players: input.max_players,
@@ -693,7 +916,10 @@ export async function deleteCampaignSceneUseCase(
   sceneId: string,
   repo: IArcanaRepository,
 ) {
-  const campaign = await repo.findCampaignById(campaignId);
+  const [campaign, scene] = await Promise.all([
+    repo.findCampaignById(campaignId),
+    repo.findSceneById(sceneId),
+  ]);
   if (!campaign) throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha nao encontrada.');
   if (
     campaign.owner_id !== authUser.userId &&
@@ -701,6 +927,9 @@ export async function deleteCampaignSceneUseCase(
     authUser.role !== 'superadmin'
   ) {
     throw new AppError(403, 'FORBIDDEN_TABLE_MASTER', 'Apenas o Mestre pode excluir cenas.');
+  }
+  if (!scene || scene.campaign_id !== campaign.id) {
+    throw new AppError(404, 'SCENE_NOT_FOUND', 'Cena nao pertence a esta campanha.');
   }
   await repo.deleteScene(sceneId);
   return { ok: true, deleted_scene_id: sceneId };
@@ -722,13 +951,15 @@ export async function triggerSceneActionUseCase(
     throw new AppError(404, 'SCENE_NOT_FOUND', 'Cena nao localizada nesta campanha.');
   }
   const member = await repo.findCampaignMember(campaign.id, authUser.userId);
-  if (
-    campaign.owner_id !== authUser.userId &&
-    authUser.role !== 'admin' &&
-    authUser.role !== 'superadmin' &&
-    member?.status !== 'active'
-  ) {
+  const isLeader =
+    campaign.owner_id === authUser.userId ||
+    authUser.role === 'admin' ||
+    authUser.role === 'superadmin';
+  if (!isLeader && member?.status !== 'active') {
     throw new AppError(403, 'FORBIDDEN', 'Apenas membros ativos podem acionar gatilhos na cena.');
+  }
+  if (scene.is_active === 0 && !isLeader) {
+    throw new AppError(403, 'SCENE_INACTIVE', 'Esta cena ainda nao foi ativada pelo Mestre.');
   }
 
   let rules: Array<Record<string, unknown>> = [];
@@ -741,10 +972,22 @@ export async function triggerSceneActionUseCase(
   const stateData = parseJsonSafe(scene.state_data_json);
   const campaignState = parseJsonSafe(campaign.state_json);
   const character = await repo.findCharacterByUserAndCampaign(authUser.userId, campaign.id);
+  const campaignScenes = await repo.listScenesByCampaign(campaign.id);
+  const campaignSceneIds = new Set(campaignScenes.map((s) => s.id));
 
   const matchingRules = rules.filter((r) => {
     const trig = (r.trigger as Record<string, unknown> | undefined) ?? {};
-    return trig.type === input.trigger_type;
+    if (trig.type !== input.trigger_type) return false;
+    if (
+      (trig.type === 'enter_tile' || trig.type === 'interact_tile') &&
+      trig.x !== undefined &&
+      trig.y !== undefined
+    ) {
+      if (Number(input.params.x) !== Number(trig.x) || Number(input.params.y) !== Number(trig.y)) {
+        return false;
+      }
+    }
+    return true;
   });
 
   const logs: string[] = [];
@@ -790,9 +1033,9 @@ export async function triggerSceneActionUseCase(
       const eType = eff.type as string | undefined;
       const params = (eff.params as Record<string, unknown> | undefined) ?? {};
       if (eType === 'show_toast') {
-        toasts.push(String(params.message ?? 'Gatilho acionado.'));
+        toasts.push(sanitizeText(String(params.message ?? 'Gatilho acionado.'), 240));
       } else if (eType === 'log_diary') {
-        const txt = String(params.text ?? 'Evento registrado na cena.');
+        const txt = sanitizeText(String(params.text ?? 'Evento registrado na cena.'), 400);
         logs.push(txt);
         const entries = (campaignState.diary_entries as Array<Record<string, unknown>> | undefined) ?? [];
         entries.unshift({
@@ -804,12 +1047,15 @@ export async function triggerSceneActionUseCase(
           author_id: authUser.userId,
           created_at: new Date().toISOString(),
         });
-        campaignState.diary_entries = entries;
+        campaignState.diary_entries = entries.slice(0, 200);
       } else if (eType === 'transfer_scene') {
-        transferSceneId = String(params.target_scene_id ?? '');
+        const targetId = String(params.target_scene_id ?? '');
+        if (campaignSceneIds.has(targetId)) {
+          transferSceneId = targetId;
+        }
       } else if (eType === 'award_item' && character) {
         const slots = JSON.parse(character.slots_json) as string[];
-        const itemLabel = String(params.item_name ?? params.item_id ?? 'Relíquia');
+        const itemLabel = sanitizeText(String(params.item_name ?? params.item_id ?? 'Relíquia'), 80);
         slots.push(itemLabel);
         await repo.upsertCharacter({
           ...character,
@@ -820,7 +1066,10 @@ export async function triggerSceneActionUseCase(
         const statuses = parseJsonSafe(character.statuses_json);
         const cur = Number(statuses.anima_current ?? 10);
         const max = Number(statuses.anima_max ?? 10);
-        const delta = Number(params.amount ?? 2);
+        const rawDelta = Number(params.amount ?? 2);
+        const delta = Number.isFinite(rawDelta)
+          ? Math.min(100, Math.max(0, Math.round(rawDelta)))
+          : 2;
         statuses.anima_current =
           eType === 'apply_damage' ? Math.max(0, cur - delta) : Math.min(max, cur + delta);
         await repo.upsertCharacter({

@@ -49,8 +49,11 @@ class _HeroSheetHighlightModalState extends State<HeroSheetHighlightModal> {
 
   static const _paperdollSlots = [
     'Cabeca',
+    'Rosto',
+    'Pescoco',
     'Tronco',
     'Costas',
+    'Bracos',
     'Mao 1',
     'Mao 2',
     'Pernas',
@@ -305,11 +308,23 @@ class _HeroSheetHighlightModalState extends State<HeroSheetHighlightModal> {
                       const SizedBox(height: 8),
                       Row(
                         children: [
-                          _statStepper('PV', _hpCur, (v) => setState(() => _hpCur = v)),
+                          _statStepper(
+                            'PV',
+                            _hpCur,
+                            (v) => setState(() => _hpCur = v.clamp(0, _hpMax)),
+                          ),
                           const SizedBox(width: 8),
-                          _statStepper('Anima', _animaCur, (v) => setState(() => _animaCur = v)),
+                          _statStepper(
+                            'Anima',
+                            _animaCur,
+                            (v) => setState(() => _animaCur = v.clamp(0, _animaMax)),
+                          ),
                           const SizedBox(width: 8),
-                          _statStepper('Exaustao', _exhaustion, (v) => setState(() => _exhaustion = v)),
+                          _statStepper(
+                            'Exaustao',
+                            _exhaustion,
+                            (v) => setState(() => _exhaustion = v.clamp(0, 10)),
+                          ),
                         ],
                       ),
                       const SizedBox(height: 8),
@@ -331,7 +346,7 @@ class _HeroSheetHighlightModalState extends State<HeroSheetHighlightModal> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Equipamentos (9 Slots Corporais)',
+                        'Equipamentos (12 Slots Corporais)',
                         style: TextStyle(fontWeight: FontWeight.w700, color: p.goldHighlight),
                       ),
                       const SizedBox(height: 8),

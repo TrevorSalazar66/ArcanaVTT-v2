@@ -3,6 +3,7 @@ import type { IArcanaRepository } from '../../data/interfaces';
 import type { reportSubmitSchema } from '../../schemas/sync_schemas';
 import type { AuthenticatedUser } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
+import { sanitizeText } from '../../utils/sanitize';
 
 const ENTITY_TO_DB_ORIGIN: Record<
   string,
@@ -53,11 +54,15 @@ export async function submitUniversalReportUseCase(
     ? await repo.findLatestDeviceByUserId(input.target_user_id)
     : null;
 
+  const cleanReason = sanitizeText(input.reason_category, 60);
+  const cleanDescription = sanitizeText(input.description, 600);
+  const cleanContextSession = sanitizeText(input.context_session, 64);
+
   const autoTags = [
     `[TIPO: ${label}]`,
     `#origem:${input.origin_type}`,
     `#alvo:${input.origin_id}`,
-    `#sessao:${input.context_session}`,
+    `#sessao:${cleanContextSession}`,
     `#cargo_relator:${authUser.role}`,
     `#utc:${timestampUtc.slice(0, 19)}Z`,
   ];
@@ -69,13 +74,13 @@ export async function submitUniversalReportUseCase(
     origin_type: dbOriginType,
     entity_type: input.origin_type,
     origin_id: input.origin_id,
-    reason_category: input.reason_category,
-    description: input.description,
+    reason_category: cleanReason,
+    description: cleanDescription,
     auto_tags_json: JSON.stringify(autoTags),
     evidence_snapshot_json: JSON.stringify({
       reporter_device: authUser.deviceFingerprint.slice(0, 12),
       target_device_fingerprint: targetDevice?.device_fingerprint ?? null,
-      context_session: input.context_session,
+      context_session: cleanContextSession,
       entity_type: input.origin_type,
       captured_at: timestampUtc,
     }),

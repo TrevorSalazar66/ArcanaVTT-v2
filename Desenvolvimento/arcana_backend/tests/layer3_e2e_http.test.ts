@@ -9,9 +9,10 @@ describe('Layer 3 — End-to-End HTTP (Hono Edge API + RBAC + Motor Universal + 
 
     const res = await app.request('/api/health');
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; service: string; version: string };
+    const body = (await res.json()) as Record<string, unknown>;
     expect(body.ok).toBe(true);
     expect(body.service).toBe('arcana-vtt-backend');
+    expect(body.d1_bound).toBeUndefined();
   });
 
   it('2. Fluxo completo HTTP: Barreira PROFILE_INCOMPLETE -> Setup -> Key -> Sistema -> Guilda -> Mesa -> Ficha -> Cena -> Hardware Ban -> Lockout', async () => {
@@ -116,9 +117,9 @@ describe('Layer 3 — End-to-End HTTP (Hono Edge API + RBAC + Motor Universal + 
       headers,
       body: JSON.stringify({ action: 'guilds.boost', guild_id: gJson.guild.id, points: 1000 }),
     });
-    expect(boostRes.status).toBe(200);
-    const boostJson = (await boostRes.json()) as { leveled_up_to: number; guild: { shared_world_json: string } };
-    expect(boostJson.leveled_up_to).toBe(2);
+    expect(boostRes.status).toBe(403);
+    const boostJson = (await boostRes.json()) as { ok: boolean; error: string };
+    expect(boostJson.error).toBe('PAID_FEATURE_DISABLED');
 
     // Cria campanha
     const cRes = await app.request('/api/sync', {
@@ -262,30 +263,53 @@ describe('Layer 3 — End-to-End HTTP (Hono Edge API + RBAC + Motor Universal + 
     });
     expect(retryPlAuth.status).toBe(403);
 
-    // Lockout de Emergencia + Desbloqueio por Chave Unica no Superadmin
-    const lockRes = await app.request('/api/auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'lockout_trigger',
-        user_id: authJson.user.id,
-        reason: 'Suspeita E2E',
-      }),
-    });
+    // Lockout de Emergencia exige Bearer autenticado + Desbloqueio por Chave Unica
+    const unauthLockRes = await app.request(
+      '/api/auth',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'lockout_trigger',
+          user_id: authJson.user.id,
+          reason: 'Tentativa nao autenticada',
+        }),
+      },
+      { ENVIRONMENT: 'test' },
+    );
+    expect(unauthLockRes.status).toBe(401);
+
+    const lockRes = await app.request(
+      '/api/auth',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'lockout_trigger',
+          user_id: authJson.user.id,
+          reason: 'Suspeita E2E',
+        }),
+      },
+      { ENVIRONMENT: 'test' },
+    );
     expect(lockRes.status).toBe(200);
     const lockJson = (await lockRes.json()) as { recovery_code_preview: string };
     expect(lockJson.recovery_code_preview).toBeTruthy();
 
-    const unlockRes = await app.request('/api/auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'lockout_verify',
-        email: 'fundador.e2e@arcanavtt.com',
-        recovery_code: lockJson.recovery_code_preview,
-        device_fingerprint: 'fp_e2e_android_01',
-      }),
-    });
+    const unlockRes = await app.request(
+      '/api/auth',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'lockout_verify',
+          email: 'fundador.e2e@arcanavtt.com',
+          recovery_code: lockJson.recovery_code_preview,
+          device_fingerprint: 'fp_e2e_android_01',
+        }),
+      },
+      { ENVIRONMENT: 'test' },
+    );
     expect(unlockRes.status).toBe(200);
   });
 });

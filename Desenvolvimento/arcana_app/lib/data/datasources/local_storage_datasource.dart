@@ -69,7 +69,7 @@ class LocalStorageDatasource {
 
   Future<void> saveFontScale(double scale) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble(_keyFontScale, scale.clamp(0.85, 1.45));
+    await prefs.setDouble(_keyFontScale, scale.clamp(0.8, 1.5));
   }
 
   Future<double> loadFontScale() async {
@@ -152,5 +152,8 @@ class LocalStorageDatasource {
     await prefs.setBool(_keySessionActive, false);
     await prefs.remove(_keyBearerToken);
     await prefs.remove(_keyOnboardingCompleted);
+    await prefs.remove(_keyUserId);
+    await prefs.remove(_keyEmail);
+    await prefs.remove(_keyRole);
   }
 }

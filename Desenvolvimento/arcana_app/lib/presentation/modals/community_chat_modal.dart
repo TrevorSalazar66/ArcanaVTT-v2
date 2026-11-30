@@ -35,6 +35,19 @@ class _CommunityChatModalState extends State<CommunityChatModal> {
   String? _replyPreview;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        widget.controller.fetchChannelMessages(
+          widget.channelId,
+          campaignId: widget.campaignId,
+        );
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _msgCtrl.dispose();
     _npcCtrl.dispose();

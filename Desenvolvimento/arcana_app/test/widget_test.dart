@@ -297,6 +297,12 @@ void main() {
 
       expect(find.text('Catalogo Dinamico de Sistemas'), findsOneWidget);
       expect(find.textContaining('AlphaD6'), findsNothing);
+      expect(find.textContaining('KEY-ARC'), findsNothing);
+      expect(find.textContaining('Forjar Sistema'), findsNothing);
+
+      ctrl.switchActiveRoleForPreview(UserRole.mestre);
+      await tester.pumpAndSettle();
+      expect(find.text('Forjar Sistema Dinamico (Gratuito)'), findsOneWidget);
     });
 
     testWidgets('SocialProfileModal garante sigilo de e-mail e exibe 3 abas Discord',

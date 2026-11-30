@@ -5,6 +5,7 @@ import { resolveJwtSecret } from '../../middlewares/auth_middleware';
 import type { authOAuthGoogleSchema } from '../../schemas/auth_schemas';
 import type { Env, UserRole } from '../../types/env';
 import { calculateAgeUtc, generateId, sha256Hex, signJwt } from '../../utils/crypto_jwt';
+import { sanitizeText } from '../../utils/sanitize';
 
 type OAuthInput = z.infer<typeof authOAuthGoogleSchema>;
 
@@ -18,16 +19,11 @@ export async function authenticateGoogleOAuth(
   env?: Env,
   clientIp = '0.0.0.0',
 ) {
-  let verifiedSub = input.google_sub;
-  let verifiedEmail = input.email.toLowerCase();
-  let verifiedDisplayName = input.display_name;
+  let verifiedSub = sanitizeText(input.google_sub, 128);
+  let verifiedEmail = input.email.trim().toLowerCase();
+  let verifiedDisplayName = sanitizeText(input.display_name, 80);
 
-  if (
-    env?.GOOGLE_CLIENT_ID &&
-    env.GOOGLE_CLIENT_ID.trim().length > 0 &&
-    env?.ENVIRONMENT === 'production' &&
-    !input.id_token
-  ) {
+  if (env?.ENVIRONMENT === 'production' && !input.id_token) {
     throw new AppError(
       401,
       'MISSING_GOOGLE_TOKEN',
@@ -49,9 +45,27 @@ export async function authenticateGoogleOAuth(
     const tokenInfo = (await tokenRes.json()) as {
       sub?: string;
       email?: string;
+      email_verified?: boolean | string;
+      exp?: number | string;
       aud?: string;
       name?: string;
     };
+    const isEmailVerified =
+      tokenInfo.email_verified === true || tokenInfo.email_verified === 'true';
+    const tokenExpSec = Number(tokenInfo.exp);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      !tokenInfo.sub ||
+      !tokenInfo.email ||
+      !isEmailVerified ||
+      (Number.isFinite(tokenExpSec) && tokenExpSec <= nowSec)
+    ) {
+      throw new AppError(
+        401,
+        'INVALID_GOOGLE_TOKEN',
+        'Token Google OAuth 2.0 expirado, sem e-mail verificado ou incompleto.',
+      );
+    }
     const allowedClientIds = (env?.GOOGLE_CLIENT_ID ?? '')
       .split(',')
       .map((s) => s.trim())
@@ -66,10 +80,10 @@ export async function authenticateGoogleOAuth(
         'Client ID (aud) do token Google OAuth nao corresponde ao aplicativo.',
       );
     }
-    if (tokenInfo.sub) verifiedSub = tokenInfo.sub;
-    if (tokenInfo.email) verifiedEmail = tokenInfo.email.toLowerCase();
+    verifiedSub = sanitizeText(tokenInfo.sub, 128);
+    verifiedEmail = tokenInfo.email.trim().toLowerCase();
     if (tokenInfo.name && tokenInfo.name.trim().length >= 2) {
-      verifiedDisplayName = tokenInfo.name.trim();
+      verifiedDisplayName = sanitizeText(tokenInfo.name, 80);
     }
   }
 
@@ -163,7 +177,7 @@ export async function authenticateGoogleOAuth(
       id: userId,
       google_sub: verifiedSub,
       email: verifiedEmail,
-      birth_date: input.birth_date ?? '2000-01-01',
+      birth_date: input.birth_date ?? '',
       role: initialRole,
       account_status: 'active',
       suspended_until: null,
@@ -230,7 +244,6 @@ export async function authenticateGoogleOAuth(
   const token = await signJwt(
     {
       sub: user.id,
-      email: user.email,
       role: user.role,
       jti,
       dfp: input.device_fingerprint,

@@ -706,7 +706,6 @@ class _SystemForgeModalState extends State<SystemForgeModal> {
   final _diceCtrl = TextEditingController(text: '2d12 / Pool / 1d20');
   final _attrsCtrl = TextEditingController(text: 'Forca, Destreza, Intelecto, Vontade');
   final _descCtrl = TextEditingController();
-  final _keyCtrl = TextEditingController();
   bool _isOfficial = false;
   bool _creating = false;
   String? _errorText;
@@ -717,7 +716,6 @@ class _SystemForgeModalState extends State<SystemForgeModal> {
     _diceCtrl.dispose();
     _attrsCtrl.dispose();
     _descCtrl.dispose();
-    _keyCtrl.dispose();
     super.dispose();
   }
 
@@ -730,22 +728,11 @@ class _SystemForgeModalState extends State<SystemForgeModal> {
       svgIcon: ArcanaSvgIcons.sparkles,
       title: 'Forja de Sistema Universal',
       subtitle: isAdmin
-          ? 'Modo Admin/Superadmin (Bypass de Key habilitado)'
-          : 'Exige Key de Criacao emitida pelo Admin/Superadmin',
+          ? 'Modo Admin/Superadmin (Sem limite de sistemas)'
+          : 'Criacao gratuita para Mestres (ate 15 sistemas proprios)',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!isAdmin) ...[
-            TextField(
-              controller: _keyCtrl,
-              textCapitalization: TextCapitalization.characters,
-              decoration: const InputDecoration(
-                labelText: 'Key de Criacao (KEY-ARC-XXXXXX)',
-                hintText: 'Solicite uma Key ao Administrador no Painel',
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
           TextField(
             controller: _nameCtrl,
             decoration: const InputDecoration(labelText: 'Nome do Sistema de RPG'),
@@ -813,7 +800,6 @@ class _SystemForgeModalState extends State<SystemForgeModal> {
                       diceEngine: _diceCtrl.text,
                       description: _descCtrl.text,
                       attributes: attrs.isEmpty ? const ['Atributo Unico'] : attrs,
-                      creationKey: _keyCtrl.text,
                       isOfficial: isAdmin && _isOfficial,
                     );
                     if (ok && nav.mounted) {
@@ -822,7 +808,7 @@ class _SystemForgeModalState extends State<SystemForgeModal> {
                       setState(() {
                         _creating = false;
                         _errorText = widget.controller.lastSyncError ??
-                            'Falha ao validar Key ou criar sistema.';
+                            'Falha ao criar sistema ou limite atingido.';
                       });
                     }
                   },

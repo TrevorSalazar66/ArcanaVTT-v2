@@ -1561,10 +1561,10 @@ class _GeneralSettingsModalState extends State<GeneralSettingsModal> {
           const SizedBox(height: 10),
           Text('Escala de Fonte: ${(ctrl.fontScale * 100).round()}%'),
           Slider(
-            value: ctrl.fontScale,
-            min: 0.85,
-            max: 1.45,
-            divisions: 6,
+            value: ctrl.fontScale.clamp(0.8, 1.5),
+            min: 0.8,
+            max: 1.5,
+            divisions: 7,
             onChanged: (v) {
               ctrl.setFontScale(v);
               setState(() {});
@@ -1577,6 +1577,22 @@ class _GeneralSettingsModalState extends State<GeneralSettingsModal> {
               setState(() {});
             },
             title: const Text('Reduzir Animacoes de Transicao'),
+          ),
+          SwitchListTile(
+            value: ctrl.keepScreenAwake,
+            onChanged: (v) {
+              ctrl.setKeepScreenAwake(v);
+              setState(() {});
+            },
+            title: const Text('Manter Tela Ativa durante Sessao'),
+          ),
+          SwitchListTile(
+            value: ctrl.muteDiceAudio,
+            onChanged: (v) {
+              ctrl.setMuteDiceAudio(v);
+              setState(() {});
+            },
+            title: const Text('Silenciar Efeitos de Rolagem de Dados'),
           ),
           const SizedBox(height: 10),
           Text(
@@ -1661,6 +1677,36 @@ class _GeneralSettingsModalState extends State<GeneralSettingsModal> {
                 setState(() {});
               }
             },
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            initialValue: [
+              'Publico na Taverna',
+              'Apenas amigos',
+              'Privado/Oculto',
+            ].contains(ctrl.showcasePrivacy)
+                ? ctrl.showcasePrivacy
+                : 'Publico na Taverna',
+            decoration: const InputDecoration(labelText: 'Visibilidade da Vitrine Social'),
+            items: const [
+              'Publico na Taverna',
+              'Apenas amigos',
+              'Privado/Oculto',
+            ].map((q) => DropdownMenuItem(value: q, child: Text(q))).toList(),
+            onChanged: (v) {
+              if (v != null) {
+                ctrl.setShowcasePrivacy(v);
+                setState(() {});
+              }
+            },
+          ),
+          SwitchListTile(
+            value: ctrl.allowPrivateCampaignDiscovery,
+            onChanged: (v) {
+              ctrl.setAllowPrivateCampaignDiscovery(v);
+              setState(() {});
+            },
+            title: const Text('Permitir Descoberta de Mesas Privadas no Perfil'),
           ),
           const SizedBox(height: 10),
           SwitchListTile(
@@ -1779,7 +1825,7 @@ class _AdminGovernanceModalState extends State<AdminGovernanceModal> {
     return ArcanaModalScaffold(
       svgIcon: ArcanaSvgIcons.shield,
       title: 'Governanca Admin Zero-Trust',
-      subtitle: '5 Submodulos Oficiais · Votacao Colegiada & Keys',
+      subtitle: '5 Submodulos Oficiais · Votacao Colegiada & Ban',
       badgeLabel: isSuperadmin ? 'SUPERADMIN' : 'ADMIN',
       badgeColor: p.crimson,
       child: Column(
@@ -1792,7 +1838,7 @@ class _AdminGovernanceModalState extends State<AdminGovernanceModal> {
                 for (final item in [
                   (0, 'Telemetria'),
                   (1, 'Denuncias (${ctrl.reports.length})'),
-                  (2, 'Usuarios, Ban & Keys'),
+                  (2, 'Usuarios & Hardware Ban'),
                   (3, 'Fantasma'),
                   if (isSuperadmin) (4, 'Superadmin & DMs'),
                 ]) ...[
@@ -1809,7 +1855,7 @@ class _AdminGovernanceModalState extends State<AdminGovernanceModal> {
           const SizedBox(height: 14),
           if (_moduleIdx == 0) _buildTelemetry(p, ctrl),
           if (_moduleIdx == 1) _buildReportsQueue(context, p, ctrl, isSuperadmin),
-          if (_moduleIdx == 2) _buildUsersAndKeys(context, p, ctrl, isSuperadmin),
+          if (_moduleIdx == 2) _buildUsersManagement(context, p, ctrl, isSuperadmin),
           if (_moduleIdx == 3) _buildGhostModule(p, ctrl),
           if (_moduleIdx == 4 && isSuperadmin) _buildSuperadminAudit(p, ctrl),
         ],
@@ -1945,7 +1991,7 @@ class _AdminGovernanceModalState extends State<AdminGovernanceModal> {
     );
   }
 
-  Widget _buildUsersAndKeys(
+  Widget _buildUsersManagement(
     BuildContext context,
     ArcanaPalette p,
     AppController ctrl,
@@ -1954,46 +2000,12 @@ class _AdminGovernanceModalState extends State<AdminGovernanceModal> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        PrimaryGoldPillButton(
-          label: 'Gerar Key de Criacao de Sistema (KEY-ARC)',
-          svgIcon: ArcanaSvgIcons.key,
-          expand: true,
-          onPressed: () async {
-            final messenger = ScaffoldMessenger.of(context);
-            final key = await ctrl.adminGenerateCreationKey();
-            if (mounted && key != null) {
-              messenger.showSnackBar(
-                SnackBar(content: Text('Key gerada: ${key.code}')),
-              );
-              setState(() {});
-            }
-          },
-        ),
-        const SizedBox(height: 10),
-        for (final k in ctrl.systemCreationKeys.take(6))
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: HeraldicCard(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      k.code,
-                      style: TextStyle(fontWeight: FontWeight.w700, color: p.goldHighlight),
-                    ),
-                  ),
-                  HeraldicChipPill(
-                    label: k.isUsed ? 'USADA' : 'DISPONIVEL',
-                    color: k.isUsed ? p.textSecondary : p.emerald,
-                  ),
-                  IconButton(
-                    onPressed: () => Clipboard.setData(ClipboardData(text: k.code)),
-                    icon: const Icon(Icons.copy, size: 16),
-                  ),
-                ],
-              ),
-            ),
+        HeraldicCard(
+          child: Text(
+            'Criacao de sistemas proprios esta liberada gratuitamente para Mestres (limite de 15 por conta). Chaves pagas desativadas.',
+            style: TextStyle(fontSize: 12, color: p.textSecondary),
           ),
+        ),
         const SizedBox(height: 12),
         Text(
           'Contas & Sigilo (E-mail Google visivel apenas no Painel Admin):',

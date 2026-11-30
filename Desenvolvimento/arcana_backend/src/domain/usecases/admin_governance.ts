@@ -10,16 +10,6 @@ import type { AuthenticatedUser } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
 import { buildDmChannelId } from './manage_social';
 
-function generateCreationKeyCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = new Uint8Array(6);
-  crypto.getRandomValues(bytes);
-  const tail = Array.from(bytes)
-    .map((b) => chars[b % chars.length] ?? 'A')
-    .join('');
-  return `KEY-ARC-${tail}`;
-}
-
 const GRAVE_PUNISHMENTS = new Set([
   'suspend_24h',
   'suspend_7d',
@@ -35,12 +25,11 @@ export async function getAdminOverviewUseCase(
   repo: IArcanaRepository,
 ) {
   assertRole(authUser.role, ['admin', 'superadmin']);
-  const [reports, metrics, users, bannedDevices, creationKeys] = await Promise.all([
+  const [reports, metrics, users, bannedDevices] = await Promise.all([
     repo.listReports(),
     repo.listMetricsSummary(),
     repo.listUsersWithProfiles(),
     repo.listBannedDevices(),
-    repo.listSystemKeys(),
   ]);
   return {
     ok: true,
@@ -48,7 +37,7 @@ export async function getAdminOverviewUseCase(
     reports,
     users,
     banned_devices: bannedDevices,
-    creation_keys: creationKeys,
+    creation_keys: [] as unknown[],
   };
 }
 
@@ -105,6 +94,20 @@ export async function moderateReportUseCase(
     throw new AppError(404, 'REPORT_NOT_FOUND', 'Denuncia nao localizada.');
   }
 
+  if (report.target_user_id) {
+    if (report.target_user_id === 'usr_system_official') {
+      throw new AppError(403, 'PROTECTED_SYSTEM_USER', 'Conta do sistema nao pode ser moderada.');
+    }
+    const targetUser = await repo.findUserById(report.target_user_id);
+    if (targetUser?.role === 'superadmin') {
+      throw new AppError(
+        403,
+        'PROTECTED_SUPERADMIN',
+        'Contas Superadmin sao protegidas contra punicoes de moderacao.',
+      );
+    }
+  }
+
   const isGrave = GRAVE_PUNISHMENTS.has(input.decision);
   let votes: string[] = [];
   try {
@@ -113,21 +116,50 @@ export async function moderateReportUseCase(
     votes = [];
   }
 
+  const voteEntry = `${authUser.userId}:${input.decision}`;
   if (isGrave && authUser.role === 'admin') {
-    if (!votes.includes(authUser.userId)) {
-      votes.push(authUser.userId);
-    }
-    if (votes.length < 3) {
+    const filteredVotes = votes.filter((v) => !v.startsWith(`${authUser.userId}:`) && v !== authUser.userId);
+    filteredVotes.push(voteEntry);
+    votes = filteredVotes;
+
+    const matchingDecisionVotes = votes.filter(
+      (v) => v.endsWith(`:${input.decision}`) || !v.includes(':'),
+    );
+    if (matchingDecisionVotes.length < 3) {
       await repo.updateReportVotes(report.id, JSON.stringify(votes));
       return {
         ok: true,
         report_id: report.id,
         decision: input.decision,
         status: 'pending' as const,
-        votes_count: votes.length,
+        votes_count: matchingDecisionVotes.length,
         required_votes: 3,
-        message: `Voto registrado (${votes.length}/3 Admins necessarios para execucao colegiada).`,
+        message: `Voto registrado (${matchingDecisionVotes.length}/3 Admins concordando em "${input.decision}").`,
       };
+    }
+  }
+
+  if (input.decision === 'warning' && report.target_user_id) {
+    await repo.createNotification({
+      id: generateId('not'),
+      user_id: report.target_user_id,
+      category: 'sistema',
+      title: 'Advertência Oficial da Moderação',
+      body: input.ban_reason?.trim() || 'Voce recebeu uma advertencia formal por violacao das diretrizes.',
+      action_payload_json: JSON.stringify({ report_id: report.id }),
+      is_read: 0,
+      created_at: new Date().toISOString(),
+    });
+  }
+
+  if (input.decision === 'unpublish' && report.origin_type === 'campanha') {
+    const cmp = await repo.findCampaignById(report.origin_id);
+    if (cmp) {
+      await repo.updateCampaign({
+        ...cmp,
+        visibility: 'privada',
+        is_inactive_archived: 1,
+      });
     }
   }
 
@@ -175,6 +207,7 @@ export async function moderateReportUseCase(
       const uid = existing?.user_id ?? report.target_user_id;
       if (uid) {
         await repo.revokeAllUserSessions(uid);
+        await repo.revokeTrustedDevicesByUser(uid);
         await repo.updateUserStatusAndLockout(uid, 'banned', null);
       }
     }
@@ -212,35 +245,15 @@ export async function unbanDeviceAdminUseCase(
 
 export async function generateSystemCreationKeyUseCase(
   authUser: AuthenticatedUser,
-  assignedToUserId: string | undefined,
-  repo: IArcanaRepository,
+  _assignedToUserId: string | undefined,
+  _repo: IArcanaRepository,
 ) {
   assertRole(authUser.role, ['admin', 'superadmin']);
-  const nowIso = new Date().toISOString();
-  const code = generateCreationKeyCode();
-  const record = {
-    code,
-    created_by: authUser.userId,
-    assigned_to_user_id: assignedToUserId ?? null,
-    used_by_user_id: null,
-    is_used: 0,
-    created_at: nowIso,
-  };
-  await repo.createSystemKey(record);
-
-  if (assignedToUserId) {
-    await repo.createNotification({
-      id: generateId('not'),
-      user_id: assignedToUserId,
-      category: 'sistema',
-      title: 'Key de Criação de Sistema Concedida',
-      body: `Sua Key oficial para forjar um sistema proprio foi emitida: ${code}`,
-      action_payload_json: JSON.stringify({ creation_key: code }),
-      is_read: 0,
-      created_at: nowIso,
-    });
-  }
-  return { ok: true, key: record };
+  throw new AppError(
+    403,
+    'PAID_FEATURE_DISABLED',
+    'Emissao de Keys pagas de criacao desativada. A forja de sistemas ja e gratuita para Mestres.',
+  );
 }
 
 export async function auditDmsSuperadminUseCase(

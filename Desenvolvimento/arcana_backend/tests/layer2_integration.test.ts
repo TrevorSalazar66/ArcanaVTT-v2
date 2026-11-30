@@ -11,11 +11,22 @@ import { authenticateGoogleOAuth } from '../src/domain/usecases/authenticate_goo
 import {
   applyToCampaignUseCase,
   createCampaignUseCase,
+  deleteCampaignSceneUseCase,
+  listCampaignsUseCase,
   manageCampaignMemberUseCase,
+  quickJoinCampaignUseCase,
   triggerSceneActionUseCase,
   unbanPlayerFromGmUseCase,
+  updateCampaignSettingsUseCase,
   upsertCampaignSceneUseCase,
 } from '../src/domain/usecases/manage_campaigns';
+import {
+  clearChatChannelUseCase,
+  createForumTopicUseCase,
+  deleteChatMessageUseCase,
+  sendChatMessageUseCase,
+  upvoteForumTopicUseCase,
+} from '../src/domain/usecases/manage_communities';
 import {
   addFriendUseCase,
   getSocialProfileUseCase,
@@ -69,7 +80,7 @@ describe('Layer 2 — Integration Tests: Banco, Zero-Seed, Privacidade, Colegiad
     expect(sysList.systems).toHaveLength(0);
   });
 
-  it('exige Key de Criacao para jogador criar sistema, aplica heranca delta, limite 1 ficha/mesa e Ban por Mestre', async () => {
+  it('permite forja gratuita de sistema por Mestre, desativa Key paga, aplica heranca delta, 1 ficha/mesa e Ban por Mestre', async () => {
     const repo = new InMemoryArcanaRepository();
 
     const superAuth = await authenticateGoogleOAuth(
@@ -156,15 +167,30 @@ describe('Layer 2 — Integration Tests: Banco, Zero-Seed, Privacidade, Colegiad
     expect((socialView.profile as Record<string, unknown>).email).toBeUndefined();
     expect(socialView.profile.oauth_verified).toBe(true);
 
-    // Bloqueia forja de sistema sem Key para nao-Admin
+    // Funcao paga de Keys desativada e jogador comum nao pode criar sistema
+    await expect(
+      generateSystemCreationKeyUseCase(
+        {
+          userId: superAuth.user.id,
+          email: superAuth.user.email,
+          role: 'superadmin',
+          jti: 'jti_sa',
+          deviceFingerprint: 'fp_sa',
+          onboardingCompleted: 1,
+        },
+        gmAuth.user.id,
+        repo,
+      ),
+    ).rejects.toThrowError(/desativada/i);
+
     await expect(
       createSystemUseCase(
         {
-          userId: gmAuth.user.id,
-          email: gmAuth.user.email,
-          role: 'mestre',
-          jti: 'jti_gm',
-          deviceFingerprint: 'fp_gm',
+          userId: playerAuth.user.id,
+          email: playerAuth.user.email,
+          role: 'jogador',
+          jti: 'jti_pl',
+          deviceFingerprint: 'fp_pl',
           onboardingCompleted: 1,
         },
         {
@@ -178,20 +204,7 @@ describe('Layer 2 — Integration Tests: Banco, Zero-Seed, Privacidade, Colegiad
         },
         repo,
       ),
-    ).rejects.toThrowError(/Key de Criacao/i);
-
-    const issuedKey = await generateSystemCreationKeyUseCase(
-      {
-        userId: superAuth.user.id,
-        email: superAuth.user.email,
-        role: 'superadmin',
-        jti: 'jti_sa',
-        deviceFingerprint: 'fp_sa',
-        onboardingCompleted: 1,
-      },
-      gmAuth.user.id,
-      repo,
-    );
+    ).rejects.toThrowError(/Permissao insuficiente/i);
 
     const sysRes = await createSystemUseCase(
       {
@@ -209,7 +222,6 @@ describe('Layer 2 — Integration Tests: Banco, Zero-Seed, Privacidade, Colegiad
         dice_engine: '2d12',
         description: 'Sistema dinamico com Hope & Fear.',
         attributes: ['Coragem', 'Astucia'],
-        creation_key: issuedKey.key.code,
         is_official: false,
       },
       repo,
@@ -603,5 +615,283 @@ describe('Layer 2 — Integration Tests: Banco, Zero-Seed, Privacidade, Colegiad
     await unbanDeviceAdminUseCase(saUser, 'fp_troll_dev', repo);
     const devAfterUnban = await repo.findDeviceSecurity('fp_troll_dev');
     expect(devAfterUnban?.is_hardware_banned).toBe(0);
+  });
+
+  it('aplica sigilo de campanhas privadas/segredo_gm, Quick Join pendente, anti-IDOR, privacidade DM e voto unico no forum', async () => {
+    const repo = new InMemoryArcanaRepository();
+    const gmAuth = await authenticateGoogleOAuth(
+      {
+        action: 'oauth_google',
+        google_sub: 'sub_sec_gm',
+        email: 'secgm@arcana.gg',
+        display_name: 'GM Sigilo',
+        birth_date: '1990-01-01',
+        device_fingerprint: 'fp_sec_gm',
+        trust_device: true,
+      },
+      repo,
+    );
+    const gmUser = {
+      userId: gmAuth.user.id,
+      email: gmAuth.user.email,
+      role: 'superadmin' as const,
+      jti: 'jti_sec_gm',
+      deviceFingerprint: 'fp_sec_gm',
+      onboardingCompleted: 1,
+    };
+
+    const p1Auth = await authenticateGoogleOAuth(
+      {
+        action: 'oauth_google',
+        google_sub: 'sub_sec_p1',
+        email: 'secp1@arcana.gg',
+        display_name: 'Heroi Um',
+        birth_date: '1997-04-04',
+        device_fingerprint: 'fp_sec_p1',
+        trust_device: true,
+      },
+      repo,
+    );
+    const p1User = {
+      userId: p1Auth.user.id,
+      email: p1Auth.user.email,
+      role: 'jogador' as const,
+      jti: 'jti_sec_p1',
+      deviceFingerprint: 'fp_sec_p1',
+      onboardingCompleted: 1,
+    };
+
+    await setupUserProfile(
+      gmAuth.user.id,
+      { action: 'profile.setup', username: 'sec_gm', display_name: 'GM Sigilo', bio: '' },
+      repo,
+    );
+    await setupUserProfile(
+      p1Auth.user.id,
+      {
+        action: 'profile.setup',
+        username: 'sec_player1',
+        display_name: 'Player 1',
+        bio: '',
+        dm_privacy: 'friends',
+      },
+      repo,
+    );
+
+    // 1) Campanha privada não vaza em listagem de estranhos
+    await createCampaignUseCase(
+      gmUser,
+      {
+        action: 'campaigns.create',
+        title: 'Mesa Secreta Privada',
+        synopsis: 'Campanha invisivel para nao membros.',
+        system_id: 'sys_universal',
+        mode: 'ao_vivo',
+        schedule_text: 'Domingo',
+        max_slots: 4,
+        visibility: 'privada',
+        icon_name: 'lock',
+        banner_preset: 'cidadela_obsidiana',
+        age_rating: '16+',
+        tags: [],
+      },
+      repo,
+    );
+
+    const pubCmp = await createCampaignUseCase(
+      gmUser,
+      {
+        action: 'campaigns.create',
+        title: 'Mesa Publica A',
+        synopsis: 'Campanha aberta para testar segredos.',
+        system_id: 'sys_universal',
+        mode: 'ao_vivo',
+        schedule_text: 'Sabado',
+        max_slots: 5,
+        visibility: 'publica',
+        icon_name: 'sword',
+        banner_preset: 'cidadela_obsidiana',
+        age_rating: '16+',
+        tags: [],
+      },
+      repo,
+    );
+
+    await updateCampaignSettingsUseCase(
+      gmUser,
+      {
+        action: 'campaigns.update_settings',
+        campaign_id: pubCmp.campaign.id,
+        state_patch: {
+          discord_webhook_url: 'https://discord.com/api/webhooks/secret',
+          flags: { plot_twist: true },
+          diary_entries: [
+            {
+              id: 'd1',
+              scope: 'segredo_gm',
+              title: 'Vilao Real',
+              content: 'O rei e o lich',
+              visible_to_players: false,
+              author_id: gmUser.userId,
+              created_at: new Date().toISOString(),
+            },
+            {
+              id: 'd2',
+              scope: 'cronica',
+              title: 'Dia 1',
+              content: 'Chegada a vila',
+              visible_to_players: true,
+              author_id: gmUser.userId,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        },
+      },
+      repo,
+    );
+
+    const strList = await listCampaignsUseCase(
+      p1User.userId,
+      { action: 'campaigns.list', filter: 'todas' },
+      repo,
+    );
+    expect(strList.campaigns).toHaveLength(1);
+    const sanitizedState = JSON.parse(strList.campaigns[0]!.state_json) as {
+      discord_webhook_url?: string;
+      flags?: unknown;
+      diary_entries: Array<{ scope: string }>;
+    };
+    expect(sanitizedState.discord_webhook_url).toBeUndefined();
+    expect(sanitizedState.flags).toBeUndefined();
+    expect(sanitizedState.diary_entries.every((e) => e.scope !== 'segredo_gm')).toBe(true);
+
+    // 2) Quick Join cria candidatura pendente sem ocupar vaga automaticamente
+    const qjRes = await quickJoinCampaignUseCase(p1User.userId, pubCmp.campaign.quick_join_code, repo);
+    expect(qjRes.application_status).toBe('pending');
+    const afterQjCmp = await repo.findCampaignById(pubCmp.campaign.id);
+    expect(afterQjCmp?.occupied_slots).toBe(1);
+
+    // 3) Cross-campaign scenes & chat IDOR bloqueados
+    const cmpB = await createCampaignUseCase(
+      gmUser,
+      {
+        action: 'campaigns.create',
+        title: 'Mesa B',
+        synopsis: 'Segunda campanha para testar isolamento.',
+        system_id: 'sys_universal',
+        mode: 'ao_vivo',
+        schedule_text: 'Sexta',
+        max_slots: 4,
+        visibility: 'publica',
+        icon_name: 'shield',
+        banner_preset: 'cidadela_obsidiana',
+        age_rating: '16+',
+        tags: [],
+      },
+      repo,
+    );
+    const scnA = await upsertCampaignSceneUseCase(
+      gmUser,
+      {
+        action: 'scenes.upsert',
+        campaign_id: pubCmp.campaign.id,
+        name: 'Sala A',
+        description: '',
+        model_type: 'grid_2d',
+        is_active: true,
+        max_players: 4,
+        model_data: {},
+        rules_data: [],
+        state_data: {},
+      },
+      repo,
+    );
+    await expect(
+      deleteCampaignSceneUseCase(gmUser, cmpB.campaign.id, scnA.scene.id, repo),
+    ).rejects.toThrowError(/nao pertence a esta campanha/i);
+
+    const msgRes = await sendChatMessageUseCase(
+      gmUser,
+      {
+        action: 'chat.send_message',
+        channel_id: `cmp:${pubCmp.campaign.id}:geral`,
+        campaign_id: pubCmp.campaign.id,
+        content: 'Mensagem segura na mesa A',
+        with_3d6_roll: false,
+        persona: 'ic',
+      },
+      repo,
+    );
+    await expect(
+      deleteChatMessageUseCase(
+        { ...p1User, role: 'mestre' },
+        msgRes.message.id,
+        cmpB.campaign.id,
+        repo,
+      ),
+    ).rejects.toThrow();
+    await expect(
+      clearChatChannelUseCase(
+        { ...gmUser, role: 'mestre' },
+        'taverna-dos-mestres',
+        cmpB.campaign.id,
+        repo,
+      ),
+    ).rejects.toThrowError(/nao pertence a campanha/i);
+
+    // 4) Amizade bidirecional pendente + bloqueio DM friends-only
+    await expect(
+      sendDmMessageUseCase(
+        gmUser.userId,
+        'superadmin',
+        { action: 'dm.send_message', peer_user_id: p1User.userId, content: 'Oi' },
+        repo,
+      ),
+    ).rejects.toThrowError(/apenas de aliados confirmados/i);
+
+    const sentReq = await addFriendUseCase(
+      gmUser.userId,
+      { action: 'social.add_friend', username: 'sec_player1' },
+      repo,
+    );
+    expect(sentReq.friendship.status).toBe('pending');
+    await expect(
+      respondFriendUseCase(
+        gmUser.userId,
+        { action: 'social.respond_friend', friend_user_id: p1User.userId, decision: 'accept' },
+        repo,
+      ),
+    ).rejects.toThrowError(/destinatario/i);
+
+    await respondFriendUseCase(
+      p1User.userId,
+      { action: 'social.respond_friend', friend_user_id: gmUser.userId, decision: 'accept' },
+      repo,
+    );
+    const dmOk = await sendDmMessageUseCase(
+      gmUser.userId,
+      'superadmin',
+      { action: 'dm.send_message', peer_user_id: p1User.userId, content: 'Agora somos aliados!' },
+      repo,
+    );
+    expect(dmOk.ok).toBe(true);
+
+    // 5) Voto unico por usuario no forum
+    const top = await createForumTopicUseCase(
+      gmUser,
+      {
+        action: 'forum.create_topic',
+        category: 'Regras',
+        title: 'Equilibrio de 3d6',
+        content: 'Discussao sobre curvas de probabilidade 3d6.',
+      },
+      repo,
+    );
+    const v1 = await upvoteForumTopicUseCase(p1User.userId, top.topic.id, repo);
+    expect(v1.voted).toBe(true);
+    expect(v1.topic.upvotes).toBe(2);
+    const v2 = await upvoteForumTopicUseCase(p1User.userId, top.topic.id, repo);
+    expect(v2.voted).toBe(false);
+    expect(v2.topic.upvotes).toBe(1);
   });
 });

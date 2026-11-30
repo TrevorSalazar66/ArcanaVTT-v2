@@ -1,0 +1,55 @@
+name: Build Android APK (ArcanaVTT)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    name: Flutter Analyze, Test & Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Print Flutter version
+        run: flutter --version
+
+      - name: Install Flutter dependencies
+        working-directory: Desenvolvimento/arcana_app
+        run: flutter pub get
+
+      - name: Run Flutter static analyzer
+        working-directory: Desenvolvimento/arcana_app
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        working-directory: Desenvolvimento/arcana_app
+        run: flutter test
+
+      - name: Build Release APK
+        working-directory: Desenvolvimento/arcana_app
+        run: flutter build apk --release
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcana-vtt-release-apk
+          path: Desenvolvimento/arcana_app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

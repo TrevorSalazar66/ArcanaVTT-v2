@@ -63,6 +63,9 @@ class AppController extends ChangeNotifier {
   String p2pCacheQuota = '1 GB';
   String dmPrivacy = 'Qualquer usuario';
   String showcasePrivacy = 'Publico na Taverna';
+  bool allowPrivateCampaignDiscovery = true;
+  bool keepScreenAwake = false;
+  bool muteDiceAudio = false;
   bool onlinePresenceVisible = true;
   AudioMixerSettings audioMixer = const AudioMixerSettings(
     masterVolume: 0.85,
@@ -127,7 +130,6 @@ class AppController extends ChangeNotifier {
   List<AdminUserSummary> adminUsers = [];
   List<String> hardwareBannedFingerprints = [];
   List<BannedDeviceSummary> bannedDevices = [];
-  List<SystemCreationKey> systemCreationKeys = [];
   List<Map<String, String>> gmBannedPlayers = [];
   Map<String, List<CampaignScene>> campaignScenesMap = {};
   Map<String, List<HeroCharacter>> campaignCharactersMap = {};
@@ -176,6 +178,11 @@ class AppController extends ChangeNotifier {
       p2pCacheQuota = (gen['p2pCacheQuota'] as String?) ?? p2pCacheQuota;
       dmPrivacy = (gen['dmPrivacy'] as String?) ?? dmPrivacy;
       showcasePrivacy = (gen['showcasePrivacy'] as String?) ?? showcasePrivacy;
+      allowPrivateCampaignDiscovery =
+          (gen['allowPrivateCampaignDiscovery'] as bool?) ??
+              allowPrivateCampaignDiscovery;
+      keepScreenAwake = (gen['keepScreenAwake'] as bool?) ?? keepScreenAwake;
+      muteDiceAudio = (gen['muteDiceAudio'] as bool?) ?? muteDiceAudio;
       onlinePresenceVisible =
           (gen['onlinePresenceVisible'] as bool?) ?? onlinePresenceVisible;
       audioMixer = AudioMixerSettings(
@@ -236,6 +243,9 @@ class AppController extends ChangeNotifier {
       'p2pCacheQuota': p2pCacheQuota,
       'dmPrivacy': dmPrivacy,
       'showcasePrivacy': showcasePrivacy,
+      'allowPrivateCampaignDiscovery': allowPrivateCampaignDiscovery,
+      'keepScreenAwake': keepScreenAwake,
+      'muteDiceAudio': muteDiceAudio,
       'onlinePresenceVisible': onlinePresenceVisible,
       'masterVol': audioMixer.masterVolume,
       'ambVol': audioMixer.ambienceVolume,
@@ -296,10 +306,37 @@ class AppController extends ChangeNotifier {
     dmPrivacy = privacy;
     _persistGeneralSettings();
     notifyListeners();
+    if (isAuthenticated && currentUser.username.isNotEmpty) {
+      _syncCurrentProfile();
+    }
   }
 
   void setShowcasePrivacy(String privacy) {
     showcasePrivacy = privacy;
+    _persistGeneralSettings();
+    notifyListeners();
+    if (isAuthenticated && currentUser.username.isNotEmpty) {
+      _syncCurrentProfile();
+    }
+  }
+
+  void setAllowPrivateCampaignDiscovery(bool value) {
+    allowPrivateCampaignDiscovery = value;
+    _persistGeneralSettings();
+    notifyListeners();
+    if (isAuthenticated && currentUser.username.isNotEmpty) {
+      _syncCurrentProfile();
+    }
+  }
+
+  void setKeepScreenAwake(bool value) {
+    keepScreenAwake = value;
+    _persistGeneralSettings();
+    notifyListeners();
+  }
+
+  void setMuteDiceAudio(bool value) {
+    muteDiceAudio = value;
     _persistGeneralSettings();
     notifyListeners();
   }
@@ -444,12 +481,12 @@ class AppController extends ChangeNotifier {
             : account.email.split('@').first;
         idToken = auth.idToken;
       }
-    } catch (e) {
+    } catch (_) {
       isSyncing = false;
       loginViewState = OAuthSecurityState.erroHardwareBan;
       authErrorTitle = 'Falha no Google Sign-In Android';
       authErrorMessage =
-          'Nao foi possivel conectar ao Google Play Services (${e.toString()}).';
+          'Nao foi possivel conectar ao Google Play Services. Tente novamente.';
       notifyListeners();
       return false;
     }
@@ -478,7 +515,7 @@ class AppController extends ChangeNotifier {
         loginViewState = OAuthSecurityState.erroHardwareBan;
         authErrorTitle = 'Servidor Indisponivel';
         authErrorMessage =
-            'Nao foi possivel alcancar o servidor Edge Cloudflare (${edgeClient.baseUrl}).';
+            'Nao foi possivel alcancar o servidor ArcanaVTT. Verifique sua conexao e tente novamente.';
       } else {
         final code = _extractErrorCode(res.data, 'AUTH_ERROR');
         final msg = _extractErrorMessage(res.data, 'Falha ao autenticar conta Google.');
@@ -497,7 +534,12 @@ class AppController extends ChangeNotifier {
       final rawContacts = profileJson['contacts_json'] as String?;
       if (rawContacts != null && rawContacts.isNotEmpty) {
         final decoded = jsonDecode(rawContacts) as Map<String, dynamic>;
-        contacts = decoded.map((k, v) => MapEntry(k, v.toString()));
+        contacts = decoded.entries
+            .where((e) => e.key != '_privacy')
+            .fold<Map<String, String>>(
+              {},
+              (acc, e) => acc..[e.key] = e.value.toString(),
+            );
       }
     } catch (_) {}
 
@@ -522,7 +564,7 @@ class AppController extends ChangeNotifier {
     );
 
     loginViewState = onboardingDone
-        ? OAuthSecurityState.sucessoAutenticado
+        ? OAuthSecurityState.padrao
         : OAuthSecurityState.sucessoAutenticado;
     isAuthenticated = onboardingDone;
     edgeClient.bearerToken = token;
@@ -635,10 +677,13 @@ class AppController extends ChangeNotifier {
 
   Future<void> logout({bool revokeGlobal = false}) async {
     if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
-      await edgeClient.postAuth({
-        'action': 'logout',
-        'scope': revokeGlobal ? 'global' : 'single',
-      });
+      await edgeClient.postAuth(
+        {
+          'action': 'logout',
+          'scope': revokeGlobal ? 'global' : 'current',
+        },
+        includeAuth: true,
+      );
     }
     try {
       if (googleSignInProvider == null) {
@@ -649,6 +694,20 @@ class AppController extends ChangeNotifier {
     isAuthenticated = false;
     ghostSpectatorActive = false;
     loginViewState = OAuthSecurityState.padrao;
+    currentUser = const UserAccount(
+      id: '',
+      email: '',
+      username: '',
+      displayName: 'Aventureiro',
+      bio: '',
+      avatarIcon: 'shield',
+      role: UserRole.jogador,
+      reputationPoints: 0,
+      onboardingCompleted: false,
+      trustedDeviceEnabled: true,
+      trustedDaysRemaining: 15,
+      socialContacts: {},
+    );
     campaigns = [];
     characters = [];
     systems = [];
@@ -662,7 +721,6 @@ class AppController extends ChangeNotifier {
     reports = [];
     adminUsers = [];
     bannedDevices = [];
-    systemCreationKeys = [];
     gmBannedPlayers = [];
     campaignScenesMap = {};
     campaignCharactersMap = {};
@@ -673,16 +731,35 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> triggerTotalLockout() async {
-    if (currentUser.id.isNotEmpty) {
-      await edgeClient.postAuth({
-        'action': 'lockout_trigger',
-        'user_id': currentUser.id,
-        'reason': 'Botao Panico Lockout Total acionado pelo usuario',
-      });
+    if (currentUser.id.isNotEmpty &&
+        edgeClient.bearerToken != null &&
+        edgeClient.bearerToken!.isNotEmpty) {
+      await edgeClient.postAuth(
+        {
+          'action': 'lockout_trigger',
+          'user_id': currentUser.id,
+          'reason': 'Botao Panico Lockout Total acionado pelo usuario',
+        },
+        includeAuth: true,
+      );
     }
     edgeClient.bearerToken = null;
     isAuthenticated = false;
     ghostSpectatorActive = false;
+    currentUser = const UserAccount(
+      id: '',
+      email: '',
+      username: '',
+      displayName: 'Aventureiro',
+      bio: '',
+      avatarIcon: 'shield',
+      role: UserRole.jogador,
+      reputationPoints: 0,
+      onboardingCompleted: false,
+      trustedDeviceEnabled: true,
+      trustedDaysRemaining: 15,
+      socialContacts: {},
+    );
     loginViewState = OAuthSecurityState.erroLockoutTotal;
     authErrorTitle = 'Conta em Lockout Total Preventivo';
     authErrorMessage =
@@ -831,23 +908,10 @@ class AppController extends ChangeNotifier {
               .toList();
           hardwareBannedFingerprints =
               bannedDevices.map((d) => d.deviceFingerprint).toList();
-
-          final rawKeys = (adminRes.data['creation_keys'] as List<dynamic>?) ?? [];
-          systemCreationKeys = rawKeys
-              .whereType<Map<String, dynamic>>()
-              .map((k) => SystemCreationKey(
-                    code: (k['code'] as String?) ?? '',
-                    createdBy: (k['created_by'] as String?) ?? '',
-                    assignedToUserId: k['assigned_to_user_id'] as String?,
-                    usedByUserId: k['used_by_user_id'] as String?,
-                    isUsed: ((k['is_used'] as num?)?.toInt() ?? 0) == 1,
-                    createdAt: (k['created_at'] as String?) ?? '',
-                  ))
-              .toList();
         }
       }
-    } catch (e) {
-      lastSyncError = e.toString();
+    } catch (_) {
+      lastSyncError = 'Nao foi possivel sincronizar os dados com o servidor.';
     } finally {
       isSyncing = false;
       notifyListeners();
@@ -865,6 +929,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  @visibleForTesting
   void switchActiveRoleForPreview(UserRole role) {
     currentUser = currentUser.copyWith(role: role);
     notifyListeners();
@@ -883,6 +948,31 @@ class AppController extends ChangeNotifier {
     fontScale = scale.clamp(0.8, 1.5);
     await localStorage.saveFontScale(fontScale);
     notifyListeners();
+    if (isAuthenticated && currentUser.username.isNotEmpty) {
+      await _syncCurrentProfile();
+    }
+  }
+
+  String _dmPrivacyToWire(String label) {
+    final l = label.toLowerCase();
+    if (l.contains('amigo') || l.contains('aliado') || l == 'friends') {
+      return 'friends';
+    }
+    if (l.contains('mesa') || l == 'table_only') {
+      return 'table_only';
+    }
+    return 'everyone';
+  }
+
+  String _showcasePrivacyToWire(String label) {
+    final l = label.toLowerCase();
+    if (l.contains('amigo') || l.contains('aliado') || l == 'friends') {
+      return 'friends';
+    }
+    if (l.contains('privad') || l.contains('ocul') || l == 'private') {
+      return 'private';
+    }
+    return 'public';
   }
 
   Future<bool> updateProfile({
@@ -947,6 +1037,9 @@ class AppController extends ChangeNotifier {
         'contacts': ?sanitizedContacts,
         'theme_preference': themeMode.wireKey,
         'font_scale': fontScale,
+        'dm_privacy': _dmPrivacyToWire(dmPrivacy),
+        'showcase_privacy': _showcasePrivacyToWire(showcasePrivacy),
+        'allow_private_campaign_discovery': allowPrivateCampaignDiscovery,
       });
 
       if (!res.ok) {
@@ -1004,6 +1097,9 @@ class AppController extends ChangeNotifier {
       'avatar_icon': currentUser.avatarIcon,
       'theme_preference': themeMode.wireKey,
       'font_scale': fontScale,
+      'dm_privacy': _dmPrivacyToWire(dmPrivacy),
+      'showcase_privacy': _showcasePrivacyToWire(showcasePrivacy),
+      'allow_private_campaign_discovery': allowPrivateCampaignDiscovery,
     });
   }
 
@@ -1164,6 +1260,37 @@ class AppController extends ChangeNotifier {
   }
 
   Future<Campaign?> quickJoinByCode(String rawCode) async {
+    final normalized =
+        rawCode.replaceAll(RegExp(r'[^A-Za-z0-9]'), '').toUpperCase();
+    if (normalized.length < 6) return null;
+    if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
+      final res = await edgeClient.postSync({
+        'action': 'campaigns.quick_join',
+        'code': normalized,
+      });
+      if (!res.ok) {
+        lastSyncError =
+            _extractErrorMessage(res.data, 'Falha no ingresso via Quick Join.');
+        notifyListeners();
+        return null;
+      }
+      final raw = res.data['campaign'] as Map<String, dynamic>?;
+      if (raw != null) {
+        final appStatus = (res.data['application_status'] as String?) ?? 'pending';
+        final mapped = _mapCampaign(raw, {
+          'table_role': 'jogador',
+          'status': appStatus,
+        });
+        if (!campaigns.any((c) => c.id == mapped.id)) {
+          campaigns = [mapped, ...campaigns];
+        } else {
+          campaigns = campaigns.map((c) => c.id == mapped.id ? mapped : c).toList();
+        }
+        notifyListeners();
+        return mapped;
+      }
+      return null;
+    }
     final lookup = await lookupCampaignByCode(rawCode);
     return lookup?.campaign;
   }
@@ -1335,7 +1462,9 @@ class AppController extends ChangeNotifier {
             .whereType<Map<String, dynamic>>()
             .map((b) => {
                   'player_id': (b['player_id'] as String?) ?? '',
-                  'ban_reason': (b['ban_reason'] as String?) ?? '',
+                  'ban_reason': (b['ban_reason'] as String?) ??
+                      (b['reason'] as String?) ??
+                      '',
                   'created_at': (b['created_at'] as String?) ?? '',
                 })
             .toList();
@@ -1877,7 +2006,6 @@ class AppController extends ChangeNotifier {
     required String diceEngine,
     required String description,
     required List<String> attributes,
-    String? creationKey,
     bool isOfficial = false,
   }) async {
     if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
@@ -1888,14 +2016,12 @@ class AppController extends ChangeNotifier {
         'dice_engine': diceEngine.trim().isEmpty ? 'universal' : diceEngine.trim(),
         'description': description.trim(),
         'attributes': attributes,
-        if (creationKey != null && creationKey.trim().isNotEmpty)
-          'creation_key': creationKey.trim().toUpperCase(),
         'is_official': isOfficial,
       });
       if (!res.ok) {
         lastSyncError = _extractErrorMessage(
           res.data,
-          'Key de Criacao invalida ou permissao negada.',
+          'Nao foi possivel criar o sistema ou limite atingido.',
         );
         notifyListeners();
         return false;
@@ -1906,6 +2032,7 @@ class AppController extends ChangeNotifier {
         notifyListeners();
         return true;
       }
+      return false;
     }
 
     final sys = RpgSystem(
@@ -2114,7 +2241,7 @@ class AppController extends ChangeNotifier {
         memberCount: 1,
         activeTablesCount: 0,
         boostPoints: 0,
-        boostGoal: 1000,
+        boostGoal: 0,
         sharedWorldName: sharedWorldName,
         currentSeason: currentSeason,
       ),
@@ -2122,58 +2249,6 @@ class AppController extends ChangeNotifier {
     ];
     notifyListeners();
     return true;
-  }
-
-  Future<void> contributeGuildBoost(String guildId, int points) async {
-    if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
-      final res = await edgeClient.postSync({
-        'action': 'guilds.boost',
-        'guild_id': guildId,
-        'points': points,
-      });
-      if (res.ok && res.data['guild'] is Map<String, dynamic>) {
-        final updated = _mapGuild(res.data['guild'] as Map<String, dynamic>);
-        guilds = guilds.map((g) => g.id == guildId ? updated : g).toList();
-        notifyListeners();
-        return;
-      }
-    }
-
-    guilds = guilds.map((g) {
-      if (g.id != guildId) return g;
-      var lv = g.level;
-      var pts = g.boostPoints + points;
-      var goal = g.boostGoal;
-      while (pts >= goal && lv < 5) {
-        pts -= goal;
-        lv += 1;
-        goal += 500;
-      }
-      return Guild(
-        id: g.id,
-        leaderId: g.leaderId,
-        name: g.name,
-        tag: g.tag,
-        leaderHandle: g.leaderHandle,
-        description: g.description,
-        memberCount: g.memberCount,
-        activeTablesCount: g.activeTablesCount,
-        boostPoints: pts,
-        boostGoal: goal,
-        sharedWorldName: g.sharedWorldName,
-        currentSeason: g.currentSeason,
-        level: lv,
-        maxMembers: 20 + (lv - 1) * 20,
-        maxMasters: 2 + (lv - 1) * 2,
-        maxChannels: 2 + lv,
-        maxClans: 1 + (lv - 1) * 2,
-        maxCustomRoles: 3 + (lv - 1) * 3,
-        clans: g.clans,
-        wikiArticles: g.wikiArticles,
-        channels: g.channels,
-      );
-    }).toList();
-    notifyListeners();
   }
 
   Future<bool> updateGuildWorld(String guildId, Map<String, dynamic> worldPatch) async {
@@ -2279,8 +2354,11 @@ class AppController extends ChangeNotifier {
         final updated = _mapForumTopic(res.data['topic'] as Map<String, dynamic>);
         forumTopics = forumTopics.map((t) => t.id == topicId ? updated : t).toList();
         notifyListeners();
-        return;
+      } else {
+        lastSyncError = _extractErrorMessage(res.data, 'Falha ao votar no topico.');
+        notifyListeners();
       }
+      return;
     }
 
     forumTopics = forumTopics.map((t) {
@@ -2329,8 +2407,11 @@ class AppController extends ChangeNotifier {
       });
       if (res.ok) {
         await fetchForumTopicDetail(topicId);
-        return;
+      } else {
+        lastSyncError = _extractErrorMessage(res.data, 'Falha ao comentar no topico.');
+        notifyListeners();
       }
+      return;
     }
     forumTopics = forumTopics.map((t) {
       if (t.id != topicId) return t;
@@ -2346,6 +2427,36 @@ class AppController extends ChangeNotifier {
         repliesCount: t.comments.length + 1,
       );
     }).toList();
+    notifyListeners();
+  }
+
+  Future<void> fetchChannelMessages(
+    String channelId, {
+    String? campaignId,
+  }) async {
+    activeCommunityChannelId = channelId;
+    if (edgeClient.bearerToken == null || edgeClient.bearerToken!.isEmpty) {
+      notifyListeners();
+      return;
+    }
+    final res = await edgeClient.postSync({
+      'action': 'communities.overview',
+      'channel_id': channelId,
+      'campaign_id': ?campaignId,
+    });
+    if (res.ok) {
+      final rawMsgs = (res.data['messages'] as List<dynamic>?) ?? [];
+      final fetched = rawMsgs
+          .whereType<Map<String, dynamic>>()
+          .map(_mapChatMessage)
+          .toList();
+      final other =
+          chatMessages.where((m) => m.channelId != channelId).toList();
+      chatMessages = [...other, ...fetched];
+    } else {
+      lastSyncError =
+          _extractErrorMessage(res.data, 'Falha ao carregar mensagens do canal.');
+    }
     notifyListeners();
   }
 
@@ -2376,9 +2487,12 @@ class AppController extends ChangeNotifier {
       if (res.ok && res.data['message'] is Map<String, dynamic>) {
         final sent = _mapChatMessage(res.data['message'] as Map<String, dynamic>);
         chatMessages = [...chatMessages, sent];
-        notifyListeners();
-        return;
+      } else {
+        lastSyncError =
+            _extractErrorMessage(res.data, 'Falha ao enviar mensagem.');
       }
+      notifyListeners();
+      return;
     }
 
     final now = DateTime.now();
@@ -2426,8 +2540,12 @@ class AppController extends ChangeNotifier {
         final updated = _mapChatMessage(res.data['message'] as Map<String, dynamic>);
         chatMessages = chatMessages.map((m) => m.id == messageId ? updated : m).toList();
         await hydrateAllFromBackend(channelId: updated.channelId);
-        return;
+      } else {
+        lastSyncError =
+            _extractErrorMessage(res.data, 'Falha ao moderar cartao de acao.');
+        notifyListeners();
       }
+      return;
     }
     chatMessages = chatMessages.map((m) {
       if (m.id != messageId) return m;
@@ -2452,11 +2570,17 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteChatMessage(String messageId, {String? campaignId}) async {
     if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
-      await edgeClient.postSync({
+      final res = await edgeClient.postSync({
         'action': 'chat.delete_message',
         'message_id': messageId,
         'campaign_id': ?campaignId,
       });
+      if (!res.ok) {
+        lastSyncError =
+            _extractErrorMessage(res.data, 'Sem permissao para apagar mensagem.');
+        notifyListeners();
+        return;
+      }
     }
     chatMessages = chatMessages.where((m) => m.id != messageId).toList();
     notifyListeners();
@@ -2464,11 +2588,17 @@ class AppController extends ChangeNotifier {
 
   Future<void> clearChatChannel(String campaignId, String channelId) async {
     if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
-      await edgeClient.postSync({
+      final res = await edgeClient.postSync({
         'action': 'chat.clear_channel',
         'campaign_id': campaignId,
         'channel_id': channelId,
       });
+      if (!res.ok) {
+        lastSyncError =
+            _extractErrorMessage(res.data, 'Sem permissao para limpar o canal.');
+        notifyListeners();
+        return;
+      }
     }
     chatMessages = chatMessages.where((m) => m.channelId != channelId).toList();
     notifyListeners();
@@ -2819,32 +2949,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<SystemCreationKey?> adminGenerateCreationKey({
-    String? assignedToUserId,
-  }) async {
-    if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
-      final res = await edgeClient.postSync({
-        'action': 'admin.generate_creation_key',
-        if (assignedToUserId != null && assignedToUserId.isNotEmpty)
-          'assigned_to_user_id': assignedToUserId,
-      });
-      if (res.ok && res.data['key'] is Map<String, dynamic>) {
-        final k = res.data['key'] as Map<String, dynamic>;
-        final created = SystemCreationKey(
-          code: (k['code'] as String?) ?? 'KEY-ARC-0000',
-          createdBy: (k['created_by'] as String?) ?? currentUser.id,
-          assignedToUserId: k['assigned_to_user_id'] as String?,
-          isUsed: false,
-          createdAt: (k['created_at'] as String?) ?? '',
-        );
-        systemCreationKeys = [created, ...systemCreationKeys];
-        notifyListeners();
-        return created;
-      }
-    }
-    return null;
-  }
-
   Future<List<ChatMessage>> adminAuditDms(String userA, String userB) async {
     if (currentUser.role != UserRole.superadmin) return const [];
     if (edgeClient.bearerToken != null && edgeClient.bearerToken!.isNotEmpty) {
@@ -2946,15 +3050,21 @@ class AppController extends ChangeNotifier {
           orElse: () => null,
         );
 
+    final ownerUsernameRaw = ((c['owner_username'] as String?) ?? '').trim();
+    final masterHandle = ownerId == currentUser.id
+        ? '@${currentUser.username}'
+        : ownerUsernameRaw.isNotEmpty
+            ? '@${ownerUsernameRaw.replaceFirst(RegExp(r'^@+'), '')}'
+            : '@mestre';
     return Campaign(
       id: (c['id'] as String?) ?? '',
       ownerId: ownerId,
       title: (c['title'] as String?) ?? 'Campanha sem titulo',
       synopsis: (c['synopsis'] as String?) ?? '',
-      masterHandle: ownerId == currentUser.id ? '@${currentUser.username}' : '@mestre',
+      masterHandle: masterHandle,
       systemId: sysId,
       systemName: matchedSystem?.name ?? 'Motor Universal',
-      quickJoinCode: (c['quick_join_code'] as String?) ?? 'ARC000',
+      quickJoinCode: (c['quick_join_code'] as String?) ?? '',
       mode: mode,
       scheduleText: (c['schedule_text'] as String?) ?? 'Tempo Livre',
       maxSlots: (c['max_slots'] as int?) ?? 5,
@@ -3126,19 +3236,23 @@ class AppController extends ChangeNotifier {
       }
     } catch (_) {}
 
+    final leaderUsernameRaw = ((g['leader_username'] as String?) ?? '').trim();
+    final leaderHandle = (g['leader_id'] as String?) == currentUser.id
+        ? '@${currentUser.username}'
+        : leaderUsernameRaw.isNotEmpty
+            ? '@${leaderUsernameRaw.replaceFirst(RegExp(r'^@+'), '')}'
+            : '@anfitriao';
     return Guild(
       id: (g['id'] as String?) ?? '',
       leaderId: (g['leader_id'] as String?) ?? '',
       name: (g['name'] as String?) ?? 'Guilda',
       tag: (g['tag'] as String?) ?? 'ARC',
-      leaderHandle: (g['leader_id'] as String?) == currentUser.id
-          ? '@${currentUser.username}'
-          : '@anfitriao',
+      leaderHandle: leaderHandle,
       description: (g['description'] as String?) ?? '',
       memberCount: (g['member_count'] as int?) ?? 1,
       activeTablesCount: (g['active_tables_count'] as int?) ?? 0,
       boostPoints: (g['boost_points'] as int?) ?? 0,
-      boostGoal: (g['boost_goal'] as int?) ?? 1000,
+      boostGoal: (g['boost_goal'] as int?) ?? 0,
       sharedWorldName: (w['world'] as String?) ?? 'Mundo Compartilhado',
       currentSeason: (w['season'] as String?) ?? 'Temporada I',
       level: (w['level'] as num?)?.toInt() ?? 1,

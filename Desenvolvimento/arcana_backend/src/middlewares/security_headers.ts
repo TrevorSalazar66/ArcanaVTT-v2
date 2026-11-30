@@ -18,11 +18,11 @@ export async function securityHeadersMiddleware(
     .filter(Boolean);
 
   if (c.req.method === 'OPTIONS') {
-    const corsOrigin = allowedList.includes(origin) ? origin : allowedList[0] ?? '*';
+    const corsOrigin = origin && allowedList.includes(origin) ? origin : '';
     return new Response(null, {
       status: 204,
       headers: {
-        'Access-Control-Allow-Origin': corsOrigin,
+        ...(corsOrigin ? { 'Access-Control-Allow-Origin': corsOrigin } : {}),
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-Fingerprint',
         'Access-Control-Max-Age': '86400',

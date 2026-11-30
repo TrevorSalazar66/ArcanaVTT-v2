@@ -1,8 +1,11 @@
 import type { z } from 'zod';
 import type { IArcanaRepository } from '../../data/interfaces';
+import { AppError } from '../../middlewares/error_handler';
 import type { syncPresenceSchema, syncSignalSchema } from '../../schemas/sync_schemas';
 import type { AuthenticatedUser, UserRole } from '../../types/env';
 import { generateId } from '../../utils/crypto_jwt';
+
+const PRESENCE_TTL_MS = 45_000;
 
 const ROLE_WEIGHT: Record<UserRole, number> = {
   superadmin: 500,
@@ -36,16 +39,44 @@ export function computeLeaderScore(
   return roleBase + latencyScore + batteryScore;
 }
 
+async function resolveTablePeerRole(
+  authUser: AuthenticatedUser,
+  campaignId: string,
+  repo: IArcanaRepository,
+): Promise<UserRole> {
+  const [campaign, membership] = await Promise.all([
+    repo.findCampaignById(campaignId),
+    repo.findCampaignMember(campaignId, authUser.userId),
+  ]);
+  if (!campaign) {
+    throw new AppError(404, 'CAMPAIGN_NOT_FOUND', 'Campanha nao encontrada para sinalizacao P2P.');
+  }
+  const isPlatformAdmin = authUser.role === 'admin' || authUser.role === 'superadmin';
+  if (campaign.owner_id !== authUser.userId && membership?.status !== 'active' && !isPlatformAdmin) {
+    throw new AppError(
+      403,
+      'FORBIDDEN_P2P_CAMPAIGN',
+      'Apenas membros ativos da campanha podem participar da sincronizacao P2P.',
+    );
+  }
+  if (campaign.owner_id === authUser.userId) return 'mestre';
+  if (membership?.status === 'active') return membership.table_role;
+  return authUser.role;
+}
+
 export async function registerP2pPresenceUseCase(
   authUser: AuthenticatedUser,
   input: z.infer<typeof syncPresenceSchema>,
   repo: IArcanaRepository,
 ) {
-  const score = computeLeaderScore(authUser.role, input.latency_ms, input.battery_pct);
+  const tableRole = await resolveTablePeerRole(authUser, input.campaign_id, repo);
+  const score = computeLeaderScore(tableRole, input.latency_ms, input.battery_pct);
+  const nowMs = Date.now();
+  const sinceIso = new Date(nowMs - PRESENCE_TTL_MS).toISOString();
   const payload: PresencePayload = {
     user_id: authUser.userId,
     peer_id: input.peer_id,
-    role: authUser.role,
+    role: tableRole,
     latency_ms: input.latency_ms,
     battery_pct: input.battery_pct,
     score,
@@ -59,12 +90,20 @@ export async function registerP2pPresenceUseCase(
     to_peer_id: '*',
     signal_type: 'presence',
     payload_json: JSON.stringify(payload),
-    created_at: new Date().toISOString(),
+    created_at: new Date(nowMs).toISOString(),
   });
 
-  const peersRaw = await repo.listP2pPresenceByCampaign(input.campaign_id);
+  const [peersRaw, pendingSignals] = await Promise.all([
+    repo.listP2pPresenceByCampaign(input.campaign_id),
+    repo.listP2pSignalsForPeer(input.campaign_id, input.peer_id, sinceIso),
+  ]);
+
   const latestByPeer = new Map<string, PresencePayload>();
   for (const row of peersRaw) {
+    const createdMs = Date.parse(row.created_at);
+    if (Number.isFinite(createdMs) && nowMs - createdMs > PRESENCE_TTL_MS) {
+      continue;
+    }
     try {
       const parsed = JSON.parse(row.payload_json) as PresencePayload;
       if (!latestByPeer.has(parsed.peer_id)) {
@@ -92,6 +131,7 @@ export async function registerP2pPresenceUseCase(
       score: elected.score,
     },
     active_peers_count: latestByPeer.size,
+    pending_signals: pendingSignals,
   };
 }
 
@@ -100,6 +140,7 @@ export async function forwardP2pSignalUseCase(
   input: z.infer<typeof syncSignalSchema>,
   repo: IArcanaRepository,
 ) {
+  await resolveTablePeerRole(authUser, input.campaign_id, repo);
   const signal = {
     id: generateId('sig'),
     campaign_id: input.campaign_id,

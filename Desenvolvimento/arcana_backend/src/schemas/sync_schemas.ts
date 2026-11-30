@@ -45,6 +45,9 @@ export const profileSetupSchema = z.object({
     .enum(['escuro_heraldico', 'oled', 'alto_contraste_solar'])
     .optional(),
   font_scale: z.number().min(0.8).max(1.5).optional(),
+  dm_privacy: z.enum(['everyone', 'friends', 'table_only']).optional(),
+  showcase_privacy: z.enum(['public', 'friends', 'private']).optional(),
+  allow_private_campaign_discovery: z.boolean().optional(),
 });
 
 export const campaignsListSchema = z.object({
@@ -201,6 +204,7 @@ export const systemsToggleFavoriteSchema = z.object({
 export const compendiumQuerySchema = z.object({
   action: z.literal('compendium.query'),
   system_id: z.string().min(3).max(64),
+  campaign_id: z.string().max(64).optional(),
   category: compendiumCategorySchema.optional(),
   search: z.string().max(100).optional(),
 });
@@ -226,6 +230,7 @@ export const compendiumUpsertSchema = z.object({
 export const communitiesOverviewSchema = z.object({
   action: z.literal('communities.overview'),
   channel_id: z.string().min(2).max(64).default('taverna-dos-mestres'),
+  campaign_id: z.string().max(64).optional(),
 });
 
 export const announcementsCreateSchema = z.object({

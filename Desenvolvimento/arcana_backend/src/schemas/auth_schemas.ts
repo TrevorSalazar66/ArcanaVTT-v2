@@ -26,7 +26,7 @@ export const authOAuthGoogleSchema = z.object({
 
 export const authLockoutTriggerSchema = z.object({
   action: z.literal('lockout_trigger'),
-  user_id: z.string().min(3).max(80),
+  user_id: z.string().min(3).max(80).optional(),
   reason: z.string().min(3).max(240).default('Bloqueio preventivo solicitado pelo usuario'),
 });
 

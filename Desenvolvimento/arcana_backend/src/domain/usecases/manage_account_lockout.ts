@@ -29,9 +29,12 @@ export async function triggerAccountLockout(
 
   const recoveryCode = generateSixDigitCode();
   const recoveryHash = await sha256Hex(`${user.email}:${recoveryCode}`);
+  const expiresAtMs = Date.now() + 15 * 60 * 1000;
+  const storedLockoutPayload = `v2:${expiresAtMs}:0:${recoveryHash}`;
 
   await repo.revokeAllUserSessions(user.id);
-  await repo.updateUserStatusAndLockout(user.id, 'locked', recoveryHash);
+  await repo.revokeTrustedDevicesByUser(user.id);
+  await repo.updateUserStatusAndLockout(user.id, 'locked', storedLockoutPayload);
 
   let emailDispatched = false;
   if (env?.RESEND_API_KEY) {
@@ -46,7 +49,7 @@ export async function triggerAccountLockout(
           from: env.EMAIL_FROM ?? 'seguranca@arcanavtt.app',
           to: [user.email],
           subject: 'ArcanaVTT — Lockout Total Ativado & Codigo de Desbloqueio',
-          text: `Sua conta entrou em Lockout Total (${reason}). Codigo de recuperacao: ${recoveryCode}.`,
+          text: `Sua conta entrou em Lockout Total (${reason}). Codigo de recuperacao valido por 15 minutos: ${recoveryCode}.`,
         }),
       });
       emailDispatched = resp.ok;
@@ -60,14 +63,14 @@ export async function triggerAccountLockout(
     account_status: 'locked' as const,
     sessions_revoked: true,
     email_dispatched: emailDispatched,
-    recovery_code_preview: env?.ENVIRONMENT !== 'production' ? recoveryCode : undefined,
+    recovery_code_preview: env?.ENVIRONMENT === 'test' ? recoveryCode : undefined,
     message:
-      'Lockout Total ativado. Todas as sessoes foram encerradas e um codigo de desbloqueio foi enviado ao seu e-mail.',
+      'Lockout Total ativado. Todas as sessoes e dispositivos confiaveis foram encerrados e um codigo de desbloqueio foi enviado ao seu e-mail.',
   };
 }
 
 /**
- * Valida o código enviado por e-mail e libera a conta em Lockout Total.
+ * Valida o código enviado por e-mail (TTL 15min e máx. 5 tentativas) e libera a conta em Lockout Total.
  */
 export async function verifyAccountLockoutUnlock(
   email: string,
@@ -75,7 +78,7 @@ export async function verifyAccountLockoutUnlock(
   deviceFingerprint: string,
   repo: IArcanaRepository,
 ) {
-  const user = await repo.findUserByGoogleSubOrEmail('', email.toLowerCase());
+  const user = await repo.findUserByEmail(email.toLowerCase());
   if (!user) {
     throw new AppError(404, 'USER_NOT_FOUND', 'Conta nao encontrada.');
   }
@@ -90,7 +93,32 @@ export async function verifyAccountLockoutUnlock(
   }
 
   const expectedHash = await sha256Hex(`${user.email}:${recoveryCode}`);
-  if (!user.lockout_token_hash || user.lockout_token_hash !== expectedHash) {
+  const rawStored = user.lockout_token_hash;
+  if (!rawStored) {
+    throw new AppError(403, 'INVALID_LOCKOUT_CODE', 'Nenhum codigo de lockout ativo para esta conta.');
+  }
+
+  if (rawStored.startsWith('v2:')) {
+    const parts = rawStored.split(':');
+    const expMs = Number(parts[1]);
+    const attempts = Number(parts[2] ?? '0');
+    const storedHash = parts[3] ?? '';
+
+    if (!Number.isFinite(expMs) || Date.now() > expMs) {
+      throw new AppError(403, 'LOCKOUT_CODE_EXPIRED', 'Codigo de recuperacao expirado. Solicite novo bloqueio.');
+    }
+    if (attempts >= 5) {
+      throw new AppError(429, 'LOCKOUT_MAX_ATTEMPTS', 'Limite de tentativas excedido. Aguarde novo codigo.');
+    }
+    if (storedHash !== expectedHash) {
+      await repo.updateUserStatusAndLockout(
+        user.id,
+        'locked',
+        `v2:${expMs}:${attempts + 1}:${storedHash}`,
+      );
+      throw new AppError(403, 'INVALID_LOCKOUT_CODE', 'Codigo de verificacao invalido.');
+    }
+  } else if (rawStored !== expectedHash) {
     throw new AppError(403, 'INVALID_LOCKOUT_CODE', 'Codigo de verificacao invalido.');
   }
 

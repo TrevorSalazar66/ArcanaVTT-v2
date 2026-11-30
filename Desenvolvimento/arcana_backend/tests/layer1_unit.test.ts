@@ -107,9 +107,27 @@ describe('Layer 1 — Unit Tests: Motor Universal & Regras Puras', () => {
     );
   });
 
-  it('oculta categorias vazias automaticamente ao consultar compendio', async () => {
+  it('oculta categorias vazias e aplica RoleGate em compendio por papel do usuario', async () => {
     const repo = new InMemoryArcanaRepository();
+    const playerUser = {
+      userId: 'usr_player_unit',
+      email: 'pl@unit.gg',
+      role: 'jogador' as const,
+      jti: 'jti_pl',
+      deviceFingerprint: 'fp_pl',
+      onboardingCompleted: 1,
+    };
+    const gmUser = {
+      userId: 'usr_gm_unit',
+      email: 'gm@unit.gg',
+      role: 'mestre' as const,
+      jti: 'jti_gm',
+      deviceFingerprint: 'fp_gm',
+      onboardingCompleted: 1,
+    };
+
     const emptyRes = await queryCompendiumUseCase(
+      playerUser,
       { action: 'compendium.query', system_id: 'sys_custom_1' },
       repo,
     );
@@ -124,17 +142,54 @@ describe('Layer 1 — Unit Tests: Motor Universal & Regras Puras', () => {
       rarity: 'Raro',
       slots_weight: 2,
       description: 'Armadura leve forjada.',
-      properties_json: '{}',
+      properties_json: JSON.stringify({
+        author_id: gmUser.userId,
+        is_all_hidden: false,
+        blocks: {
+          defesa: { label: 'CA +2', is_visible: true },
+          segredo_gm: { label: 'Maldicao Oculta', is_visible: false },
+        },
+      }),
+      created_at: new Date().toISOString(),
+    });
+    await repo.upsertCompendiumItem({
+      id: 'cmpi_test_secret',
+      system_id: 'sys_custom_1',
+      campaign_id: null,
+      category: 'pistas',
+      name: 'Pacto Secreto do Vilao',
+      rarity: 'Unico',
+      slots_weight: 0,
+      description: 'Oculto para jogadores.',
+      properties_json: JSON.stringify({
+        author_id: gmUser.userId,
+        is_all_hidden: true,
+        blocks: {},
+      }),
       created_at: new Date().toISOString(),
     });
 
-    const result = await queryCompendiumUseCase(
+    const playerResult = await queryCompendiumUseCase(
+      playerUser,
       { action: 'compendium.query', system_id: 'sys_custom_1' },
       repo,
     );
-    expect(result.visible_categories).toEqual(['equipamentos']);
-    expect(result.category_counts.pistas).toBe(0);
-    expect(result.items).toHaveLength(1);
+    expect(playerResult.visible_categories).toEqual(['equipamentos']);
+    expect(playerResult.category_counts.pistas).toBe(0);
+    expect(playerResult.items).toHaveLength(1);
+    const parsedPlayerProps = JSON.parse(playerResult.items[0]!.properties_json) as {
+      blocks: Record<string, unknown>;
+    };
+    expect(parsedPlayerProps.blocks.defesa).toBeDefined();
+    expect(parsedPlayerProps.blocks.segredo_gm).toBeUndefined();
+
+    const gmResult = await queryCompendiumUseCase(
+      gmUser,
+      { action: 'compendium.query', system_id: 'sys_custom_1' },
+      repo,
+    );
+    expect(gmResult.visible_categories).toEqual(['equipamentos', 'pistas']);
+    expect(gmResult.items).toHaveLength(2);
   });
 
   it('assina e valida JWT HMAC-SHA256 com verificacao de integridade', async () => {

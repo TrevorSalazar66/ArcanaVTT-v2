@@ -83,6 +83,7 @@ export interface SystemCreationKeyRecord {
 export interface CampaignRecord {
   id: string;
   owner_id: string;
+  owner_username?: string;
   title: string;
   synopsis: string;
   system_id: string;
@@ -157,6 +158,7 @@ export interface CompendiumItemRecord {
 export interface GuildRecord {
   id: string;
   leader_id: string;
+  leader_username?: string;
   name: string;
   tag: string;
   description: string;
@@ -294,6 +296,7 @@ export interface CampaignMemberDetailRecord extends CampaignMemberRecord {
 
 export interface IArcanaRepository {
   findUserByGoogleSubOrEmail(googleSub: string, email: string): Promise<UserRecord | null>;
+  findUserByEmail(email: string): Promise<UserRecord | null>;
   findUserById(userId: string): Promise<UserRecord | null>;
   countRealUsers(): Promise<number>;
   createUserWithProfile(user: UserRecord, profile: UserProfileRecord): Promise<void>;
@@ -309,6 +312,7 @@ export interface IArcanaRepository {
   findDeviceSecurity(fingerprint: string): Promise<DeviceSecurityRecord | null>;
   findLatestDeviceByUserId(userId: string): Promise<DeviceSecurityRecord | null>;
   upsertDeviceSecurity(record: DeviceSecurityRecord): Promise<void>;
+  revokeTrustedDevicesByUser(userId: string): Promise<void>;
   listBannedDevices(): Promise<DeviceSecurityRecord[]>;
 
   createSession(session: SessionRecord): Promise<void>;
@@ -324,6 +328,8 @@ export interface IArcanaRepository {
   findCampaignById(id: string): Promise<CampaignRecord | null>;
   createCampaign(campaign: CampaignRecord, ownerMembership: CampaignMemberRecord): Promise<void>;
   updateCampaign(campaign: CampaignRecord): Promise<void>;
+  touchCampaignActivity(campaignId: string, lastActivityAt: string): Promise<void>;
+  markCampaignInactiveArchived(campaignId: string): Promise<void>;
   upsertCampaignMember(member: CampaignMemberRecord): Promise<void>;
   incrementCampaignOccupiedSlots(campaignId: string): Promise<void>;
   decrementCampaignOccupiedSlots(campaignId: string): Promise<void>;
@@ -343,6 +349,7 @@ export interface IArcanaRepository {
   deleteScene(sceneId: string): Promise<void>;
 
   listSystems(): Promise<SystemRecord[]>;
+  countSystemsByAuthor(authorId: string): Promise<number>;
   createSystem(system: SystemRecord): Promise<void>;
   listCompendiumBySystem(systemId: string): Promise<CompendiumItemRecord[]>;
   findCompendiumItemById(itemId: string): Promise<CompendiumItemRecord | null>;
@@ -363,6 +370,7 @@ export interface IArcanaRepository {
   listForumTopics(): Promise<ForumTopicRecord[]>;
   createForumTopic(topic: ForumTopicRecord): Promise<void>;
   upvoteForumTopic(topicId: string, delta?: number): Promise<ForumTopicRecord | null>;
+  voteForumTopic(topicId: string, userId: string): Promise<{ topic: ForumTopicRecord; voted: boolean } | null>;
   listForumComments(topicId: string): Promise<ForumCommentRecord[]>;
   createForumComment(comment: ForumCommentRecord): Promise<void>;
   listAnnouncements(): Promise<AnnouncementRecord[]>;
@@ -394,6 +402,7 @@ export interface IArcanaRepository {
 
   createP2pSignal(signal: P2pSignalRecord): Promise<void>;
   listP2pPresenceByCampaign(campaignId: string): Promise<P2pSignalRecord[]>;
+  listP2pSignalsForPeer(campaignId: string, toPeerId: string, sinceIso: string): Promise<P2pSignalRecord[]>;
   listMetricsSummary(): Promise<{
     users_count: number;
     campaigns_count: number;

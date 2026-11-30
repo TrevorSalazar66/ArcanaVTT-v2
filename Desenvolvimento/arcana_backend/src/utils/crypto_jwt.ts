@@ -2,7 +2,7 @@ import type { UserRole } from '../types/env';
 
 export interface JwtPayload {
   sub: string;
-  email: string;
+  email?: string;
   role: UserRole;
   jti: string;
   dfp: string;
@@ -80,6 +80,12 @@ export async function verifyJwt(
     return null;
   }
   try {
+    const decodedHeader = JSON.parse(
+      new TextDecoder().decode(fromBase64Url(header)),
+    ) as { alg?: string; typ?: string };
+    if (decodedHeader.alg !== 'HS256') {
+      return null;
+    }
     const key = await importHmacKey(secret);
     const sigBytes = fromBase64Url(sig);
     const dataBytes = new TextEncoder().encode(`${header}.${body}`);
@@ -95,7 +101,7 @@ export async function verifyJwt(
     const decoded = new TextDecoder().decode(fromBase64Url(body));
     const parsed = JSON.parse(decoded) as JwtPayload;
     const nowSeconds = Math.floor(Date.now() / 1000);
-    if (!parsed.exp || parsed.exp <= nowSeconds) {
+    if (!parsed.sub || !parsed.jti || !parsed.exp || parsed.exp <= nowSeconds) {
       return null;
     }
     return parsed;
@@ -136,12 +142,24 @@ export function calculateAgeUtc(
   birthDateIso: string,
   now: Date = new Date(),
 ): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDateIso)) {
+    return -1;
+  }
   const parts = birthDateIso.split('-').map((p) => Number.parseInt(p, 10));
   if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
     return -1;
   }
   const [year, month, day] = parts;
-  if (!year || !month || !day) {
+  if (!year || !month || !day || month < 1 || month > 12 || day < 1 || day > 31) {
+    return -1;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() + 1 !== month ||
+    probe.getUTCDate() !== day ||
+    probe.getTime() > now.getTime()
+  ) {
     return -1;
   }
   let age = now.getUTCFullYear() - year;

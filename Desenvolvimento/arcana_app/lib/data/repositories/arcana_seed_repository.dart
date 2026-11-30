@@ -31,13 +31,13 @@ class ArcanaSeedData {
         TutorialModule(
           id: 'tut_04',
           title: '4. Comunidades, DMs & Guildas',
-          subtitle: 'Shared World, Clas, Boost Nv.1-5, DMs 1-a-1 e Denuncia Universal',
+          subtitle: 'Shared World, Clas, Canais, DMs 1-a-1 e Denuncia Universal',
           completed: false,
         ),
         TutorialModule(
           id: 'tut_05',
           title: '5. Forja de Sistemas & Delta Homebrew',
-          subtitle: 'Keys de Criacao, Blocos RoleGate e Motor Agnostico de Regras',
+          subtitle: 'Criacao gratuita para Mestres, Blocos RoleGate e Motor Agnostico',
           completed: false,
         ),
       ];
@@ -48,7 +48,7 @@ class ArcanaSeedData {
           tag: 'OFICIAL',
           title: 'ArcanaVTT Motor Universal Agnostico Ativo',
           summary:
-              'Nenhum sistema engessado: forje sistemas com Key de Criacao, role formulas dinamicas e crie ate 18 cenas por mesa.',
+              'Nenhum sistema engessado: Mestres forjam sistemas gratuitamente, rolam formulas dinamicas e criam ate 18 cenas por mesa.',
         ),
         NewsItem(
           id: 'news_02',
