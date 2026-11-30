@@ -18,7 +18,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _OfflineStubEdgeClient extends CloudflareEdgeClient {
   @override
-  Future<EdgeResponse> postAuth(Map<String, dynamic> payload) async {
+  Future<EdgeResponse> postAuth(
+    Map<String, dynamic> payload, {
+    bool includeAuth = false,
+  }) async {
     return const EdgeResponse(
       ok: false,
       statusCode: 0,
@@ -290,7 +293,12 @@ void main() {
           theme: ThemeData.dark().copyWith(
             extensions: const [ArcanaPalette.escuroHeraldico],
           ),
-          home: Scaffold(body: SystemsTabScreen(controller: ctrl)),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: ctrl,
+              builder: (_, _) => SystemsTabScreen(controller: ctrl),
+            ),
+          ),
         ),
       );
       await tester.pumpAndSettle();

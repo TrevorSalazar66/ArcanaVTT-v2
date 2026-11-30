@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../controllers/app_controller.dart';
 import '../../../core/constants/svg_icons.dart';
+import '../../../core/security/rbac_guard.dart';
 import '../../../core/theme/arcana_colors.dart';
 import '../../../domain/entities/arcana_entities.dart';
 import '../../modals/modal_shell.dart';
